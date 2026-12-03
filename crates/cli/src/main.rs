@@ -1918,7 +1918,7 @@ fn save_model(path: &Path, model: PrimitiveModel) -> Result<(), Box<dyn Error>> 
     Ok(())
 }
 
-const SCENE_PROJECT_VERSION: u32 = 27;
+const SCENE_PROJECT_VERSION: u32 = 28;
 const MAX_SCENE_OBJECTS: usize = 4096;
 const MAX_SCENE_LAYERS: usize = 128;
 const DEFAULT_SCENE_LAYER_ID: u64 = 1;
@@ -1997,6 +1997,7 @@ struct SceneObjectData {
     model: PrimitiveModel,
     layer_id: u64,
     visible: bool,
+    locked: bool,
     name: SceneObjectName,
     group_id: Option<u64>,
 }
@@ -2008,6 +2009,7 @@ impl SceneObjectData {
             model,
             layer_id: DEFAULT_SCENE_LAYER_ID,
             visible: true,
+            locked: false,
             name: SceneObjectName::generated(id, model.kind),
             group_id: None,
         }
@@ -2019,6 +2021,7 @@ impl SceneObjectData {
             model,
             layer_id,
             visible: true,
+            locked: false,
             name: SceneObjectName::generated(id, model.kind),
             group_id: None,
         }
@@ -2086,6 +2089,7 @@ impl SceneDocument {
             model,
             layer_id,
             visible: true,
+            locked: false,
             name: SceneObjectName::generated(id, model.kind),
             group_id: None,
         });
@@ -2186,10 +2190,11 @@ impl SceneDocument {
         }
         for (index, object) in self.objects.iter().enumerate() {
             contents.push_str(&format!(
-                "object_{index}_id={}\nobject_{index}_layer_id={}\nobject_{index}_visible={}\nobject_{index}_name_hex={}\nobject_{index}_group_id={}\nobject_{index}_model_hex={}\n",
+                "object_{index}_id={}\nobject_{index}_layer_id={}\nobject_{index}_visible={}\nobject_{index}_locked={}\nobject_{index}_name_hex={}\nobject_{index}_group_id={}\nobject_{index}_model_hex={}\n",
                 object.id,
                 object.layer_id,
                 object.visible,
+                object.locked,
                 hex_encode(object.name.as_str().as_bytes()),
                 object.group_id.unwrap_or(0),
                 hex_encode(object.model.serialize().as_bytes())
@@ -2376,6 +2381,15 @@ impl SceneDocument {
             } else {
                 true
             };
+            let locked = if version >= 28 {
+                fields
+                    .remove(format!("object_{index}_locked").as_str())
+                    .ok_or_else(|| format!("project is missing object_{index}_locked"))?
+                    .parse::<bool>()
+                    .map_err(|_| format!("invalid object_{index}_locked"))?
+            } else {
+                false
+            };
             let name = if version >= 26 {
                 let encoded_name = fields
                     .remove(format!("object_{index}_name_hex").as_str())
@@ -2405,6 +2419,7 @@ impl SceneDocument {
                 model,
                 layer_id,
                 visible,
+                locked,
                 name,
                 group_id,
             });
@@ -2491,6 +2506,7 @@ fn load_scene(path: &Path) -> Result<SceneDocument, Box<dyn Error>> {
                 | "OPENJEWELCAD_PROJECT=25"
                 | "OPENJEWELCAD_PROJECT=26"
                 | "OPENJEWELCAD_PROJECT=27"
+                | "OPENJEWELCAD_PROJECT=28"
         )
     ) {
         SceneDocument::parse(&contents)
@@ -2540,6 +2556,7 @@ fn load_model(path: &Path) -> Result<PrimitiveModel, Box<dyn Error>> {
                 | "OPENJEWELCAD_PROJECT=25"
                 | "OPENJEWELCAD_PROJECT=26"
                 | "OPENJEWELCAD_PROJECT=27"
+                | "OPENJEWELCAD_PROJECT=28"
         )
     ) {
         let scene = SceneDocument::parse(&contents)?;
@@ -3989,15 +4006,18 @@ mod tests {
         let second_id = scene.add_model_to_layer(second, 2).unwrap();
         assert_eq!((first_id, second_id), (1, 2));
         scene.objects[0].visible = false;
+        scene.objects[0].locked = true;
         scene.objects[0].name = SceneObjectName::new("Center stone").unwrap();
         let reopened = SceneDocument::parse(&scene.serialize().unwrap()).unwrap();
         assert_eq!(reopened, scene);
         assert_eq!(reopened.active_layer_id, 2);
         assert_eq!(reopened.objects[1].layer_id, 2);
         assert!(!reopened.objects[0].visible);
+        assert!(reopened.objects[0].locked);
         assert_eq!(reopened.objects[0].name.as_str(), "Center stone");
         assert_eq!(reopened.objects[1].name.as_str(), "Sphere 2");
         assert!(reopened.objects[1].visible);
+        assert!(!reopened.objects[1].locked);
         assert!(!reopened.layers[1].visible);
         assert!(reopened.layers[1].locked);
 
@@ -4007,7 +4027,7 @@ mod tests {
     }
 
     #[test]
-    fn scene_projects_migrate_versions_22_through_26_to_grouped_object_format() {
+    fn scene_projects_migrate_versions_22_through_27_to_locked_object_format() {
         let model = PrimitiveModel::new(PrimitiveKind::Box, [2.0, 3.0, 4.0]).unwrap();
         let legacy_v22 = format!(
             "OPENJEWELCAD_PROJECT=22\nscene_object_count=1\nnext_object_id=2\nobject_0_id=1\nobject_0_model_hex={}\n",
@@ -4020,7 +4040,15 @@ mod tests {
         assert_eq!(migrated_v22.objects[0].group_id, None);
         assert_eq!(migrated_v22.next_group_id, 1);
 
-        let source_v27 = SceneDocument::from_single(model).serialize().unwrap();
+        let source_v28 = SceneDocument::from_single(model).serialize().unwrap();
+        let source_v27 = source_v28
+            .replace("OPENJEWELCAD_PROJECT=28", "OPENJEWELCAD_PROJECT=27")
+            .replace("object_0_locked=false\n", "");
+        let migrated_v27 = SceneDocument::parse(&source_v27).unwrap();
+        assert_eq!(migrated_v27.objects[0].name.as_str(), "Box 1");
+        assert_eq!(migrated_v27.objects[0].group_id, None);
+        assert!(!migrated_v27.objects[0].locked);
+
         let source_v26 = source_v27
             .replace("OPENJEWELCAD_PROJECT=27", "OPENJEWELCAD_PROJECT=26")
             .replace("next_group_id=1\n", "")

@@ -205,7 +205,7 @@ impl SceneItem {
     }
 
     fn is_selectable(&self) -> bool {
-        self.is_visible() && !self.layer_locked
+        self.is_visible() && !self.layer_locked && !self.data.locked
     }
 }
 
@@ -268,6 +268,9 @@ enum SceneEdit {
     },
     SetGroup {
         changes: Vec<(u64, Option<u64>, Option<u64>)>,
+    },
+    SetObjectLock {
+        changes: Vec<(u64, bool, bool)>,
     },
     Move {
         deltas: Vec<(u64, [f64; 3])>,
@@ -364,6 +367,17 @@ impl SceneEdit {
                     }
                 }
             }
+            Self::SetObjectLock { changes } => {
+                for (id, before_locked, after_locked) in changes {
+                    if let Some(item) = scene_objects.iter_mut().find(|item| item.data.id == *id) {
+                        item.data.locked = if forward {
+                            *after_locked
+                        } else {
+                            *before_locked
+                        };
+                    }
+                }
+            }
             Self::Move { deltas } => {
                 let direction = if forward { 1.0 } else { -1.0 };
                 for (id, delta) in deltas {
@@ -438,6 +452,7 @@ fn duplicate_scene_object_data(
             model,
             layer_id: source.layer_id,
             visible: true,
+            locked: source.locked,
             name: source.name.copied_from(id),
             group_id,
         });
@@ -1034,6 +1049,40 @@ impl CadApp {
         );
     }
 
+    fn set_scene_object_locked(&mut self, id: u64, locked: bool) {
+        let Some(item) = self.scene_objects.iter().find(|item| item.data.id == id) else {
+            return;
+        };
+        let was_locked = item.data.locked;
+        if was_locked == locked {
+            return;
+        }
+        if locked {
+            let invalidates_copy = self
+                .copy_session
+                .as_ref()
+                .is_some_and(|session| session.source_objects.iter().any(|source| source.id == id));
+            if invalidates_copy {
+                self.finish_interactive_copy();
+            }
+            self.cancel_gumball_transform();
+            self.selection_drag = None;
+        }
+        let edit = SceneEdit::SetObjectLock {
+            changes: vec![(id, was_locked, locked)],
+        };
+        edit.apply(&mut self.scene_objects, true);
+        self.record_scene_edit(edit);
+        self.refresh_editor_after_history();
+        self.set_status(
+            format!(
+                "{} object {id}.",
+                if locked { "Locked" } else { "Unlocked" }
+            ),
+            false,
+        );
+    }
+
     fn rename_scene_object(&mut self, id: u64, name: String) {
         let candidate = match SceneObjectName::new(&name) {
             Ok(name) => name,
@@ -1565,35 +1614,41 @@ impl CadApp {
         }
     }
 
-    fn write_project(&mut self, path: PathBuf) -> bool {
-        let result = (|| {
-            if let Some(id) = self.selected_object_id {
-                let index = self
-                    .scene_objects
-                    .iter()
-                    .position(|item| item.data.id == id)
-                    .ok_or("selected object no longer exists")?;
-                let before = self.scene_objects[index].data;
-                if !self.scene_objects[index].layer_locked {
-                    let model = self.current_model()?;
-                    let mut after = SceneObjectData::in_layer(id, model, before.layer_id);
-                    after.name = before.name;
-                    if before != after {
-                        self.record_scene_edit(SceneEdit::Replace { before, after });
-                        self.scene_objects[index].data = after;
-                    }
+    fn scene_document_for_save(&mut self) -> Result<SceneDocument, Box<dyn Error>> {
+        if let Some(id) = self.selected_object_id {
+            let index = self
+                .scene_objects
+                .iter()
+                .position(|item| item.data.id == id)
+                .ok_or("selected object no longer exists")?;
+            let before = self.scene_objects[index].data;
+            if !self.scene_objects[index].layer_locked && !before.locked {
+                let model = self.current_model()?;
+                let mut after = SceneObjectData::in_layer(id, model, before.layer_id);
+                after.visible = before.visible;
+                after.locked = before.locked;
+                after.name = before.name;
+                after.group_id = before.group_id;
+                if before != after {
+                    self.record_scene_edit(SceneEdit::Replace { before, after });
+                    self.scene_objects[index].data = after;
                 }
             }
-            let document = SceneDocument {
-                next_object_id: self.next_object_id,
-                objects: self.scene_objects.iter().map(|item| item.data).collect(),
-                next_group_id: self.next_group_id,
-                next_layer_id: self.next_scene_layer_id,
-                active_layer_id: self.active_layer_id,
-                layers: self.scene_layers.clone(),
-            };
-            save_scene(&path, &document)
-        })();
+        }
+        Ok(SceneDocument {
+            next_object_id: self.next_object_id,
+            objects: self.scene_objects.iter().map(|item| item.data).collect(),
+            next_group_id: self.next_group_id,
+            next_layer_id: self.next_scene_layer_id,
+            active_layer_id: self.active_layer_id,
+            layers: self.scene_layers.clone(),
+        })
+    }
+
+    fn write_project(&mut self, path: PathBuf) -> bool {
+        let result = self
+            .scene_document_for_save()
+            .and_then(|document| save_scene(&path, &document));
         let saved = result.is_ok();
         match result {
             Ok(()) => {
@@ -1617,10 +1672,10 @@ impl CadApp {
         if self.selected_object_id.is_some_and(|id| {
             self.scene_objects
                 .iter()
-                .any(|item| item.data.id == id && item.layer_locked)
+                .any(|item| item.data.id == id && (item.layer_locked || item.data.locked))
         }) {
             self.set_status(
-                "Unlock this object's layer before editing its geometry.",
+                "Unlock this object and its layer before editing its geometry.",
                 true,
             );
             return;
@@ -1647,6 +1702,7 @@ impl CadApp {
                             model: item.data.model,
                             layer_id: before.layer_id,
                             visible: before.visible,
+                            locked: before.locked,
                             name: before.name,
                             group_id: before.group_id,
                         };
@@ -2112,8 +2168,8 @@ impl CadApp {
         else {
             return;
         };
-        if self.scene_objects[index].layer_locked {
-            self.set_status("Unlock this object's layer before deleting it.", true);
+        if self.scene_objects[index].layer_locked || self.scene_objects[index].data.locked {
+            self.set_status("Unlock this object and its layer before deleting it.", true);
             return;
         }
         let object = self.scene_objects[index].data;
@@ -2155,6 +2211,15 @@ impl CadApp {
     ) -> bool {
         if sources.is_empty() {
             self.set_status("Select one or more objects before copying.", true);
+            return false;
+        }
+        if sources.iter().any(|source| {
+            !self
+                .scene_objects
+                .iter()
+                .any(|item| item.data.id == source.id && item.is_selectable())
+        }) {
+            self.set_status("Hidden or locked objects cannot be copied.", true);
             return false;
         }
         if self.scene_objects.len().saturating_add(sources.len()) > super::MAX_SCENE_OBJECTS {
@@ -2384,7 +2449,7 @@ impl CadApp {
             .map(|item| item.data.id)
             .collect();
         if movable_ids.is_empty() {
-            return Err("selected objects are hidden or on locked layers".into());
+            return Err("selected objects are hidden or locked".into());
         }
         if rotation_delta_deg == [0.0; 3] && scale_factor == 1.0 {
             return Ok(movable_ids.len());
@@ -2409,6 +2474,7 @@ impl CadApp {
                 model: before.model.with_transform(transform)?,
                 layer_id: before.layer_id,
                 visible: before.visible,
+                locked: before.locked,
                 name: before.name,
                 group_id: before.group_id,
             };
@@ -3168,6 +3234,7 @@ impl CadApp {
         let mut requested_hide_selection = false;
         let mut requested_show_hidden = false;
         let mut requested_object_visibility = Vec::new();
+        let mut requested_object_locks = Vec::new();
         let mut layer_name_drafts = self.layer_name_drafts.clone();
         let mut object_name_drafts = self.object_name_drafts.clone();
         let mut assign_selection_requested = false;
@@ -3373,7 +3440,13 @@ impl CadApp {
                                 item.data.group_id.map_or_else(String::new, |group_id| {
                                     format!(" · Group {group_id}")
                                 }),
-                                if item.layer_locked { " 🔒" } else { "" }
+                                if item.data.locked {
+                                    " · Object locked"
+                                } else if item.layer_locked {
+                                    " · Layer locked"
+                                } else {
+                                    ""
+                                }
                             );
                             let response = if item.is_selectable() {
                                 ui.selectable_label(
@@ -3388,6 +3461,17 @@ impl CadApp {
                                     Some((id, ui.input(|input| input.modifiers.command)));
                             }
                             if ui
+                                .small_button(if item.data.locked { "🔒" } else { "🔓" })
+                                .on_hover_text(if item.data.locked {
+                                    "Unlock this object"
+                                } else {
+                                    "Lock this object"
+                                })
+                                .clicked()
+                            {
+                                requested_object_locks.push((id, !item.data.locked));
+                            }
+                            if ui
                                 .small_button(if item.data.visible { "◉" } else { "○" })
                                 .on_hover_text(if item.data.visible {
                                     "Hide this object"
@@ -3400,11 +3484,11 @@ impl CadApp {
                             }
                             if ui
                                 .add_enabled(
-                                    !item.layer_locked,
+                                    !item.layer_locked && !item.data.locked,
                                     egui::Button::new("×").small(),
                                 )
-                                .on_hover_text(if item.layer_locked {
-                                    "Unlock this object's layer to delete it"
+                                .on_hover_text(if item.layer_locked || item.data.locked {
+                                    "Unlock this object and its layer to delete it"
                                 } else {
                                     "Delete this object"
                                 })
@@ -4379,6 +4463,9 @@ impl CadApp {
                 }
                 for (id, visible) in requested_object_visibility {
                     self.set_scene_object_visibility(id, visible);
+                }
+                for (id, locked) in requested_object_locks {
+                    self.set_scene_object_locked(id, locked);
                 }
                 if let Some((id, name)) = requested_object_rename {
                     self.rename_scene_object(id, name);
@@ -5398,10 +5485,7 @@ impl CadApp {
                         self.load_scene_item_into_editor(id);
                     }
                     Ok(id) if self.scene_objects.iter().any(|item| item.data.id == id) => {
-                        self.set_status(
-                            format!("Object {id} is hidden or on a locked layer."),
-                            true,
-                        );
+                        self.set_status(format!("Object {id} is hidden or locked."), true);
                     }
                     Ok(id) => self.set_status(format!("Object {id} does not exist."), true),
                     Err(_) => self.set_status("Use Select followed by an object number.", true),
@@ -5474,10 +5558,7 @@ impl CadApp {
                             .map(|item| item.data.id)
                             .collect();
                         if moved_ids.is_empty() {
-                            self.set_status(
-                                "Selected objects are hidden or on locked layers.",
-                                true,
-                            );
+                            self.set_status("Selected objects are hidden or locked.", true);
                             return;
                         }
                         let count = moved_ids.len();
@@ -8949,6 +9030,7 @@ mod preview_tests {
             data: SceneObjectData {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
                 visible: true,
+                locked: false,
                 name: SceneObjectName::new("Test object").unwrap(),
                 group_id: None,
                 id: 1,
@@ -9000,6 +9082,7 @@ mod preview_tests {
             data: SceneObjectData {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
                 visible: true,
+                locked: false,
                 name: SceneObjectName::new("Test object").unwrap(),
                 group_id: None,
                 id: 1,
@@ -9100,6 +9183,7 @@ mod preview_tests {
             data: SceneObjectData {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
                 visible: true,
+                locked: false,
                 name: SceneObjectName::new("Test object").unwrap(),
                 group_id: None,
                 id,
@@ -9244,6 +9328,7 @@ mod preview_tests {
             data: SceneObjectData {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
                 visible: true,
+                locked: false,
                 name: SceneObjectName::new("Test object").unwrap(),
                 group_id: None,
                 id,
@@ -9315,6 +9400,7 @@ mod preview_tests {
             data: SceneObjectData {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
                 visible: true,
+                locked: false,
                 name: SceneObjectName::new("Test object").unwrap(),
                 group_id: None,
                 id: 17,
@@ -9356,6 +9442,7 @@ mod preview_tests {
             data: SceneObjectData {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
                 visible: true,
+                locked: false,
                 name: SceneObjectName::new("Test object").unwrap(),
                 group_id: None,
                 id: 1,
@@ -9395,6 +9482,7 @@ mod preview_tests {
             data: SceneObjectData {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
                 visible: true,
+                locked: false,
                 name: SceneObjectName::new("Test object").unwrap(),
                 group_id: None,
                 id: 1,
@@ -9428,6 +9516,7 @@ mod preview_tests {
                 data: SceneObjectData {
                     layer_id: DEFAULT_SCENE_LAYER_ID,
                     visible: true,
+                    locked: false,
                     name: SceneObjectName::new("Test object").unwrap(),
                     group_id: None,
                     id,
@@ -9529,6 +9618,7 @@ mod preview_tests {
                 SceneObjectData {
                     layer_id: DEFAULT_SCENE_LAYER_ID,
                     visible: true,
+                    locked: false,
                     name: SceneObjectName::new("Test object").unwrap(),
                     group_id: None,
                     id: index as u64 + 1,
@@ -9568,6 +9658,7 @@ mod preview_tests {
             scene_item_from_model(SceneObjectData {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
                 visible: true,
+                locked: false,
                 name: SceneObjectName::new("Test object").unwrap(),
                 group_id: None,
                 id,
@@ -9647,6 +9738,7 @@ mod preview_tests {
             data: SceneObjectData {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
                 visible: true,
+                locked: false,
                 name: SceneObjectName::new("Test object").unwrap(),
                 group_id: None,
                 id: 1,
@@ -9693,6 +9785,7 @@ mod preview_tests {
                 data: SceneObjectData {
                     layer_id: DEFAULT_SCENE_LAYER_ID,
                     visible: true,
+                    locked: false,
                     name: SceneObjectName::new("Test object").unwrap(),
                     group_id: None,
                     id,
@@ -9742,6 +9835,7 @@ mod preview_tests {
         let first = SceneObjectData {
             layer_id: DEFAULT_SCENE_LAYER_ID,
             visible: true,
+            locked: false,
             name: SceneObjectName::new("Test object").unwrap(),
             group_id: None,
             id: 1,
@@ -9750,6 +9844,7 @@ mod preview_tests {
         let second = SceneObjectData {
             layer_id: DEFAULT_SCENE_LAYER_ID,
             visible: true,
+            locked: false,
             name: SceneObjectName::new("Test object").unwrap(),
             group_id: None,
             id: 2,
@@ -9758,6 +9853,7 @@ mod preview_tests {
         let third = SceneObjectData {
             layer_id: DEFAULT_SCENE_LAYER_ID,
             visible: true,
+            locked: false,
             name: SceneObjectName::new("Test object").unwrap(),
             group_id: None,
             id: 3,
@@ -9800,6 +9896,7 @@ mod preview_tests {
             after: SceneObjectData {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
                 visible: true,
+                locked: false,
                 name: SceneObjectName::new("Test object").unwrap(),
                 group_id: None,
                 id: 1,
@@ -9814,6 +9911,7 @@ mod preview_tests {
         let first_transformed = SceneObjectData {
             layer_id: DEFAULT_SCENE_LAYER_ID,
             visible: true,
+            locked: false,
             name: SceneObjectName::new("Test object").unwrap(),
             group_id: None,
             id: first.id,
@@ -9828,6 +9926,7 @@ mod preview_tests {
         let second_transformed = SceneObjectData {
             layer_id: DEFAULT_SCENE_LAYER_ID,
             visible: true,
+            locked: false,
             name: SceneObjectName::new("Test object").unwrap(),
             group_id: None,
             id: second.id,
@@ -10044,6 +10143,66 @@ mod preview_tests {
         assert!(!app.scene_objects[0].data.visible);
         app.redo_scene_edit();
         assert!(app.scene_objects[0].data.visible);
+    }
+
+    #[test]
+    fn object_locks_protect_group_members_and_survive_save_undo_redo() {
+        let box_model = PrimitiveModel::new(PrimitiveKind::Box, [10.0, 8.0, 6.0]).unwrap();
+        let sphere_model = PrimitiveModel::new(PrimitiveKind::Sphere, [4.0, 0.0, 0.0]).unwrap();
+        let mut first = SceneObjectData::new(1, box_model);
+        let mut second = SceneObjectData::new(2, sphere_model);
+        first.group_id = Some(1);
+        second.group_id = Some(1);
+        let mut app = CadApp::new();
+        app.scene_objects = vec![scene_item_from_model(first), scene_item_from_model(second)];
+        app.next_object_id = 3;
+        app.next_group_id = 2;
+        app.load_scene_item_into_editor(1);
+        assert_eq!(app.selected_object_ids, BTreeSet::from([1, 2]));
+        app.begin_interactive_copy();
+        assert!(app.copy_session.is_some());
+
+        app.set_scene_object_locked(1, true);
+        assert!(app.copy_session.is_none());
+        assert_eq!(app.interaction_mode, InteractionMode::Select);
+        assert!(app.scene_objects[0].data.locked);
+        assert!(!app.scene_objects[0].is_selectable());
+        assert_eq!(app.selected_object_ids, BTreeSet::from([2]));
+        app.delete_scene_object(1);
+        assert_eq!(app.scene_objects.len(), 2);
+        let locked_source = app.scene_objects[0].data;
+        assert!(!app.append_scene_copies(&[locked_source], [10.0, 0.0, 0.0], true));
+        assert_eq!(app.scene_objects.len(), 2);
+
+        app.move_selected_scene_objects([6.0, 0.0, 0.0]);
+        assert_eq!(
+            app.scene_objects[0].data.model.transform.translation_mm,
+            [0.0; 3]
+        );
+        assert_eq!(
+            app.scene_objects[1].data.model.transform.translation_mm,
+            [6.0, 0.0, 0.0]
+        );
+
+        let document = app.scene_document_for_save().unwrap();
+        let reopened = SceneDocument::parse(&document.serialize().unwrap()).unwrap();
+        assert!(reopened.objects[0].locked);
+        assert_eq!(reopened.objects[0].group_id, Some(1));
+        assert!(!reopened.objects[1].locked);
+        assert_eq!(reopened.objects[1].group_id, Some(1));
+        assert_eq!(
+            reopened.objects[1].model.transform.translation_mm,
+            [6.0, 0.0, 0.0]
+        );
+
+        app.undo_scene_edit();
+        assert!(!app.scene_objects[0].data.locked);
+        assert_eq!(app.selected_object_ids, BTreeSet::from([2]));
+        app.load_scene_item_into_editor(2);
+        assert_eq!(app.selected_object_ids, BTreeSet::from([1, 2]));
+        app.redo_scene_edit();
+        assert!(app.scene_objects[0].data.locked);
+        assert_eq!(app.selected_object_ids, BTreeSet::from([2]));
     }
 
     #[test]
@@ -10344,6 +10503,7 @@ mod preview_tests {
             scene_item_from_model(SceneObjectData {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
                 visible: true,
+                locked: false,
                 name: SceneObjectName::new("Test object").unwrap(),
                 group_id: None,
                 id: 1,
@@ -10352,6 +10512,7 @@ mod preview_tests {
             scene_item_from_model(SceneObjectData {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
                 visible: true,
+                locked: false,
                 name: SceneObjectName::new("Test object").unwrap(),
                 group_id: None,
                 id: 2,
@@ -10431,6 +10592,7 @@ mod preview_tests {
             scene_item_from_model(SceneObjectData {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
                 visible: true,
+                locked: false,
                 name: SceneObjectName::new("Test object").unwrap(),
                 group_id: None,
                 id: 1,
@@ -10439,6 +10601,7 @@ mod preview_tests {
             scene_item_from_model(SceneObjectData {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
                 visible: true,
+                locked: false,
                 name: SceneObjectName::new("Test object").unwrap(),
                 group_id: None,
                 id: 2,

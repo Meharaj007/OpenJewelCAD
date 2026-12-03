@@ -376,3 +376,11 @@ Record accepted decisions here. Proposed items remain open until reviewed; do no
 - **Reason:** Designers need to organize related jewelry components and move or transform them as a selection without losing their individual feature definitions.
 - **Trade-off:** Groups are flat, unnamed, and have no independent visibility, locking, or saved history. Nested folders and named groups remain future work.
 - **Validation:** UI tests cover group selection, Group/Ungroup undo/redo, copying, and save/reopen; migration tests cover versions 22–26.
+
+## TD-048 — Lock individual scene objects
+
+- **Status:** Implemented for per-object Lock/Unlock, persistent lock state, selection/edit protection, and session undo/redo
+- **Decision:** Upgrade desktop scene files to version 28 and persist a lock flag for every scene object. The object manager can lock or unlock each item independently of its layer. Locked objects remain visible in the scene list and viewport, but cannot be selected, moved, transformed, regenerated, copied, or deleted; their visibility can still be changed from the manager. Lock changes use the normal scene undo/redo history, and versions 22–27 migrate with objects unlocked.
+- **Reason:** Jewelry designers need to protect completed stones or components while positioning neighboring parts and settings.
+- **Trade-off:** Lock history is session-only, and the project saves only the current lock state. Layer locks remain an additional coarse control.
+- **Validation:** UI tests cover protected group members, selection and transform exclusion, save/reopen, and lock undo/redo; migration tests cover versions 22–27.
