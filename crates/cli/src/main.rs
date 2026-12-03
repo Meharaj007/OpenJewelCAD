@@ -1918,10 +1918,12 @@ fn save_model(path: &Path, model: PrimitiveModel) -> Result<(), Box<dyn Error>> 
     Ok(())
 }
 
-const SCENE_PROJECT_VERSION: u32 = 25;
+const SCENE_PROJECT_VERSION: u32 = 26;
 const MAX_SCENE_OBJECTS: usize = 4096;
 const MAX_SCENE_LAYERS: usize = 128;
 const DEFAULT_SCENE_LAYER_ID: u64 = 1;
+const MAX_SCENE_OBJECT_NAME_CHARS: usize = 64;
+const MAX_SCENE_OBJECT_NAME_BYTES: usize = MAX_SCENE_OBJECT_NAME_CHARS * 4;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SceneLayerData {
@@ -1944,12 +1946,58 @@ impl SceneLayerData {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SceneObjectName {
+    bytes: [u8; MAX_SCENE_OBJECT_NAME_BYTES],
+    byte_len: u16,
+}
+
+impl SceneObjectName {
+    fn new(value: &str) -> Result<Self, Box<dyn Error>> {
+        let value = value.trim();
+        if value.is_empty()
+            || value.chars().count() > MAX_SCENE_OBJECT_NAME_CHARS
+            || value.chars().any(char::is_control)
+        {
+            return Err(format!(
+                "object names must contain 1 to {MAX_SCENE_OBJECT_NAME_CHARS} printable characters"
+            )
+            .into());
+        }
+        let value_bytes = value.as_bytes();
+        let mut bytes = [0; MAX_SCENE_OBJECT_NAME_BYTES];
+        bytes[..value_bytes.len()].copy_from_slice(value_bytes);
+        Ok(Self {
+            bytes,
+            byte_len: value_bytes.len() as u16,
+        })
+    }
+
+    fn generated(id: u64, kind: PrimitiveKind) -> Self {
+        Self::new(&format!("{} {id}", kind.display_name()))
+            .expect("generated object names meet the name limits")
+    }
+
+    fn copied_from(&self, id: u64) -> Self {
+        let suffix = format!(" Copy {id}");
+        let prefix_limit = MAX_SCENE_OBJECT_NAME_CHARS - suffix.chars().count();
+        let prefix: String = self.as_str().chars().take(prefix_limit).collect();
+        Self::new(&format!("{prefix}{suffix}")).expect("generated copy names meet the name limits")
+    }
+
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..self.byte_len as usize])
+            .expect("scene object names are validated UTF-8")
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct SceneObjectData {
     id: u64,
     model: PrimitiveModel,
     layer_id: u64,
     visible: bool,
+    name: SceneObjectName,
 }
 
 impl SceneObjectData {
@@ -1959,6 +2007,7 @@ impl SceneObjectData {
             model,
             layer_id: DEFAULT_SCENE_LAYER_ID,
             visible: true,
+            name: SceneObjectName::generated(id, model.kind),
         }
     }
 
@@ -1968,6 +2017,7 @@ impl SceneObjectData {
             model,
             layer_id,
             visible: true,
+            name: SceneObjectName::generated(id, model.kind),
         }
     }
 }
@@ -2030,6 +2080,7 @@ impl SceneDocument {
             model,
             layer_id,
             visible: true,
+            name: SceneObjectName::generated(id, model.kind),
         });
         self.next_object_id = next_id;
         Ok(id)
@@ -2119,10 +2170,11 @@ impl SceneDocument {
         }
         for (index, object) in self.objects.iter().enumerate() {
             contents.push_str(&format!(
-                "object_{index}_id={}\nobject_{index}_layer_id={}\nobject_{index}_visible={}\nobject_{index}_model_hex={}\n",
+                "object_{index}_id={}\nobject_{index}_layer_id={}\nobject_{index}_visible={}\nobject_{index}_name_hex={}\nobject_{index}_model_hex={}\n",
                 object.id,
                 object.layer_id,
                 object.visible,
+                hex_encode(object.name.as_str().as_bytes()),
                 hex_encode(object.model.serialize().as_bytes())
             ));
         }
@@ -2298,11 +2350,23 @@ impl SceneDocument {
             } else {
                 true
             };
+            let name = if version >= 26 {
+                let encoded_name = fields
+                    .remove(format!("object_{index}_name_hex").as_str())
+                    .ok_or_else(|| format!("project is missing object_{index}_name_hex"))?;
+                if encoded_name.len() > MAX_SCENE_OBJECT_NAME_BYTES * 2 {
+                    return Err(format!("object_{index}_name exceeds the supported length").into());
+                }
+                SceneObjectName::new(&hex_decode(encoded_name)?)?
+            } else {
+                SceneObjectName::generated(id, model.kind)
+            };
             objects.push(SceneObjectData {
                 id,
                 model,
                 layer_id,
                 visible,
+                name,
             });
         }
         if !fields.is_empty() {
@@ -2376,6 +2440,7 @@ fn load_scene(path: &Path) -> Result<SceneDocument, Box<dyn Error>> {
                 | "OPENJEWELCAD_PROJECT=23"
                 | "OPENJEWELCAD_PROJECT=24"
                 | "OPENJEWELCAD_PROJECT=25"
+                | "OPENJEWELCAD_PROJECT=26"
         )
     ) {
         SceneDocument::parse(&contents)
@@ -2423,6 +2488,7 @@ fn load_model(path: &Path) -> Result<PrimitiveModel, Box<dyn Error>> {
                 | "OPENJEWELCAD_PROJECT=23"
                 | "OPENJEWELCAD_PROJECT=24"
                 | "OPENJEWELCAD_PROJECT=25"
+                | "OPENJEWELCAD_PROJECT=26"
         )
     ) {
         let scene = SceneDocument::parse(&contents)?;
@@ -3872,11 +3938,14 @@ mod tests {
         let second_id = scene.add_model_to_layer(second, 2).unwrap();
         assert_eq!((first_id, second_id), (1, 2));
         scene.objects[0].visible = false;
+        scene.objects[0].name = SceneObjectName::new("Center stone").unwrap();
         let reopened = SceneDocument::parse(&scene.serialize().unwrap()).unwrap();
         assert_eq!(reopened, scene);
         assert_eq!(reopened.active_layer_id, 2);
         assert_eq!(reopened.objects[1].layer_id, 2);
         assert!(!reopened.objects[0].visible);
+        assert_eq!(reopened.objects[0].name.as_str(), "Center stone");
+        assert_eq!(reopened.objects[1].name.as_str(), "Sphere 2");
         assert!(reopened.objects[1].visible);
         assert!(!reopened.layers[1].visible);
         assert!(reopened.layers[1].locked);
@@ -3887,7 +3956,7 @@ mod tests {
     }
 
     #[test]
-    fn scene_projects_migrate_versions_22_through_24_to_layered_format() {
+    fn scene_projects_migrate_versions_22_through_25_to_named_object_format() {
         let model = PrimitiveModel::new(PrimitiveKind::Box, [2.0, 3.0, 4.0]).unwrap();
         let legacy_v22 = format!(
             "OPENJEWELCAD_PROJECT=22\nscene_object_count=1\nnext_object_id=2\nobject_0_id=1\nobject_0_model_hex={}\n",
@@ -3896,22 +3965,40 @@ mod tests {
         let migrated_v22 = SceneDocument::parse(&legacy_v22).unwrap();
         assert_eq!(migrated_v22.layers, vec![SceneLayerData::default_layer()]);
         assert_eq!(migrated_v22.objects[0].layer_id, DEFAULT_SCENE_LAYER_ID);
+        assert_eq!(migrated_v22.objects[0].name.as_str(), "Box 1");
 
-        let source_v25 = SceneDocument::from_single(model)
-            .serialize()
-            .unwrap()
+        let source_v26 = SceneDocument::from_single(model).serialize().unwrap();
+        let source_v25 = source_v26
+            .replace("OPENJEWELCAD_PROJECT=26", "OPENJEWELCAD_PROJECT=25")
+            .replace(
+                &format!(
+                    "object_0_name_hex={}\n",
+                    hex_encode(
+                        SceneObjectName::generated(1, model.kind)
+                            .as_str()
+                            .as_bytes()
+                    )
+                ),
+                "",
+            );
+        let migrated_v25 = SceneDocument::parse(&source_v25).unwrap();
+        assert_eq!(migrated_v25.objects[0].name.as_str(), "Box 1");
+
+        let source_v24 = source_v25
             .replace("OPENJEWELCAD_PROJECT=25", "OPENJEWELCAD_PROJECT=24")
             .replace("object_0_visible=true\n", "");
-        let migrated_v24 = SceneDocument::parse(&source_v25).unwrap();
+        let migrated_v24 = SceneDocument::parse(&source_v24).unwrap();
         assert!(migrated_v24.objects[0].visible);
+        assert_eq!(migrated_v24.objects[0].name.as_str(), "Box 1");
 
-        let source_v23 = source_v25
+        let source_v23 = source_v24
             .replace("OPENJEWELCAD_PROJECT=24", "OPENJEWELCAD_PROJECT=23")
             .replace("active_layer_id=1\n", "");
         let migrated_v23 = SceneDocument::parse(&source_v23).unwrap();
         assert_eq!(migrated_v23.active_layer_id, DEFAULT_SCENE_LAYER_ID);
         assert_eq!(migrated_v23.objects[0].layer_id, DEFAULT_SCENE_LAYER_ID);
         assert!(migrated_v23.objects[0].visible);
+        assert_eq!(migrated_v23.objects[0].name.as_str(), "Box 1");
     }
 
     #[test]

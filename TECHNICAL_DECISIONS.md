@@ -359,4 +359,12 @@ Record accepted decisions here. Proposed items remain open until reviewed; do no
 - **Decision:** Upgrade desktop scene files to version 25 and persist a visibility boolean on every object, defaulting to visible when migrating versions 22–24. Keep object visibility independent from layer visibility. Hidden objects remain in the object list, but are excluded from viewport drawing, picking, selection, transforms, and camera fitting; the eye control or Show hidden restores them. Visibility changes are ordinary session-undoable scene edits.
 - **Reason:** Designers need to isolate parts while keeping them in the project and preserving their layer state.
 - **Trade-off:** Visibility undo history is session-only; the saved project retains visibility but not the undo stack.
-- **Validation:** UI tests cover hidden-object save/reopen, viewport picking and selection exclusion, Hide/Show, and undo/redo; project parsing migrates versions 22–24 to visible-by-default objects.
+- **Validation:** UI tests cover hidden-object save/reopen, viewport picking and selection exclusion, Hide/Show, and undo/redo; project parsing migrates versions 22–25 to visible-by-default objects.
+
+## TD-046 — Name objects in the scene manager
+
+- **Status:** Implemented for object-list labels, selected-object rename, persistent names, copied names, and session undo/redo
+- **Decision:** Upgrade desktop scene files to version 26. Give every object a printable 1–64 character name, generated from its tool type and stable ID. Let the selected object be renamed in Properties; trim surrounding whitespace and reject empty, control-character, or overlength names. Names may repeat because stable IDs keep objects distinguishable. Copy names receive a unique copy suffix. Preserve names through transforms, regeneration, history, save, and reopen; migrate versions 22–25 with generated names.
+- **Reason:** A scene manager should identify repeated jewelry parts by the designer's chosen name instead of only by tool type and ID.
+- **Trade-off:** Names are scene labels, not parametric feature names or dependency identifiers; nested object folders and group names remain future work.
+- **Validation:** UI tests cover rename validation, undo/redo, copy naming, and save/reopen; scene parsing migrates older scene versions.

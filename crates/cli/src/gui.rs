@@ -2,7 +2,7 @@ use super::{
     export_model, load_scene, save_scene, ArcFeature, BooleanFeature, BooleanOperation,
     LineFeature, MeshExportFormat, OpenPolylineFeature, PatternFeature, PatternMode,
     PolygonProfile, PrimitiveKind, PrimitiveModel, SceneDocument, SceneLayerData, SceneObjectData,
-    TransformParams, DEFAULT_SCENE_LAYER_ID, MAX_SCENE_LAYERS,
+    SceneObjectName, TransformParams, DEFAULT_SCENE_LAYER_ID, MAX_SCENE_LAYERS,
 };
 use eframe::egui::{self, Color32, Pos2, Sense, Shape, Stroke, Vec2};
 use openjewelcad_cad_ffi::TriangleMesh;
@@ -235,6 +235,9 @@ enum SceneEdit {
     SetVisibility {
         changes: Vec<(u64, bool, bool)>,
     },
+    RenameObjects {
+        changes: Vec<(u64, SceneObjectName, SceneObjectName)>,
+    },
     Move {
         deltas: Vec<(u64, [f64; 3])>,
     },
@@ -316,6 +319,13 @@ impl SceneEdit {
                     }
                 }
             }
+            Self::RenameObjects { changes } => {
+                for (id, before_name, after_name) in changes {
+                    if let Some(item) = scene_objects.iter_mut().find(|item| item.data.id == *id) {
+                        item.data.name = if forward { *after_name } else { *before_name };
+                    }
+                }
+            }
             Self::Move { deltas } => {
                 let direction = if forward { 1.0 } else { -1.0 };
                 for (id, delta) in deltas {
@@ -372,6 +382,7 @@ fn duplicate_scene_object_data(
             model,
             layer_id: source.layer_id,
             visible: true,
+            name: source.name.copied_from(id),
         });
     }
     Ok((copies, next_id))
@@ -388,6 +399,7 @@ struct CadApp {
     curve_draft: Option<CurveDraft>,
     scene_layers: Vec<SceneLayerData>,
     layer_name_drafts: BTreeMap<u64, String>,
+    object_name_drafts: BTreeMap<u64, String>,
     next_scene_layer_id: u64,
     active_layer_id: u64,
     dragging_object_id: Option<u64>,
@@ -480,6 +492,7 @@ impl CadApp {
             next_object_id: 1,
             scene_layers: vec![SceneLayerData::default_layer()],
             layer_name_drafts: BTreeMap::new(),
+            object_name_drafts: BTreeMap::new(),
             next_scene_layer_id: DEFAULT_SCENE_LAYER_ID + 1,
             active_layer_id: DEFAULT_SCENE_LAYER_ID,
             selected_object_id: None,
@@ -960,6 +973,45 @@ impl CadApp {
         );
     }
 
+    fn rename_scene_object(&mut self, id: u64, name: String) {
+        let candidate = match SceneObjectName::new(&name) {
+            Ok(name) => name,
+            Err(error) => {
+                self.object_name_drafts.insert(
+                    id,
+                    self.scene_objects
+                        .iter()
+                        .find(|item| item.data.id == id)
+                        .map(|item| item.data.name.as_str().to_owned())
+                        .unwrap_or_default(),
+                );
+                self.set_status(format!("Could not rename object: {error}"), true);
+                return;
+            }
+        };
+        let Some(item) = self.scene_objects.iter().find(|item| item.data.id == id) else {
+            return;
+        };
+        if item.data.name == candidate {
+            self.object_name_drafts
+                .insert(id, candidate.as_str().to_owned());
+            return;
+        }
+        let before = item.data.name;
+        let edit = SceneEdit::RenameObjects {
+            changes: vec![(id, before, candidate)],
+        };
+        edit.apply(&mut self.scene_objects, true);
+        self.record_scene_edit(edit);
+        self.object_name_drafts
+            .insert(id, candidate.as_str().to_owned());
+        self.refresh_editor_after_history();
+        self.set_status(
+            format!("Renamed object {id} to {}.", candidate.as_str()),
+            false,
+        );
+    }
+
     fn apply_object_visibility_changes(&mut self, changes: Vec<(u64, bool, bool)>, verb: &str) {
         if changes.is_empty() {
             self.set_status("No object visibility changes to apply.", false);
@@ -1094,6 +1146,12 @@ impl CadApp {
 
     fn refresh_editor_after_history(&mut self) {
         self.sync_scene_layer_state();
+        self.object_name_drafts
+            .retain(|id, _| self.scene_objects.iter().any(|item| item.data.id == *id));
+        for item in &self.scene_objects {
+            self.object_name_drafts
+                .insert(item.data.id, item.data.name.as_str().to_owned());
+        }
         self.selected_object_ids.retain(|id| {
             self.scene_objects
                 .iter()
@@ -1168,6 +1226,7 @@ impl CadApp {
             Ok(document) => {
                 self.scene_layers = document.layers;
                 self.layer_name_drafts.clear();
+                self.object_name_drafts.clear();
                 self.next_scene_layer_id = document.next_layer_id;
                 self.active_layer_id = document.active_layer_id;
                 self.scene_objects = document
@@ -1228,6 +1287,7 @@ impl CadApp {
         match save_scene(&path, &document) {
             Ok(()) => {
                 self.scene_objects.clear();
+                self.object_name_drafts.clear();
                 self.next_object_id = 1;
                 self.scene_layers = document.layers.clone();
                 self.layer_name_drafts.clear();
@@ -1386,7 +1446,8 @@ impl CadApp {
                 let before = self.scene_objects[index].data;
                 if !self.scene_objects[index].layer_locked {
                     let model = self.current_model()?;
-                    let after = SceneObjectData::in_layer(id, model, before.layer_id);
+                    let mut after = SceneObjectData::in_layer(id, model, before.layer_id);
+                    after.name = before.name;
                     if before != after {
                         self.record_scene_edit(SceneEdit::Replace { before, after });
                         self.scene_objects[index].data = after;
@@ -1455,6 +1516,7 @@ impl CadApp {
                             model: item.data.model,
                             layer_id: before.layer_id,
                             visible: before.visible,
+                            name: before.name,
                         };
                         if before != after {
                             self.record_scene_edit(SceneEdit::Replace { before, after });
@@ -2184,6 +2246,7 @@ impl CadApp {
                 model: before.model.with_transform(transform)?,
                 layer_id: before.layer_id,
                 visible: before.visible,
+                name: before.name,
             };
             let replacement = build_scene_item(after)?;
             staged.push((index, before, after, replacement));
@@ -2923,6 +2986,9 @@ impl CadApp {
 
     fn show_properties(&mut self, ui: &mut egui::Ui, panel_width: f32, panel_height: f32) {
         let mut requested_selection = None;
+        let mut requested_object_rename = None;
+        let mut requested_save_project = false;
+        let mut requested_save_project_as = false;
         let mut requested_delete = None;
         let mut create_layer_requested = false;
         let mut requested_active_layer = self.active_layer_id;
@@ -2937,6 +3003,7 @@ impl CadApp {
         let mut requested_show_hidden = false;
         let mut requested_object_visibility = Vec::new();
         let mut layer_name_drafts = self.layer_name_drafts.clone();
+        let mut object_name_drafts = self.object_name_drafts.clone();
         let mut assign_selection_requested = false;
         egui::Frame::new()
             .fill(CARD)
@@ -3102,7 +3169,8 @@ impl CadApp {
                                 "●",
                             );
                             let label = format!(
-                                "{} {id} · {}{}",
+                                "{} · {} · {} · {id}{}",
+                                item.data.name.as_str(),
                                 item.data.model.kind.display_name(),
                                 layer_name,
                                 if item.layer_locked { " 🔒" } else { "" }
@@ -3150,6 +3218,29 @@ impl CadApp {
                 ui.separator();
                 ui.heading("Properties");
                 ui.label(egui::RichText::new(self.kind.display_name()).color(ACCENT));
+                if let Some(id) = self.selected_object_id {
+                    if let Some(item) = self.scene_objects.iter().find(|item| item.data.id == id) {
+                        let current_name = item.data.name.as_str().to_owned();
+                        let name_draft = object_name_drafts
+                            .entry(id)
+                            .or_insert_with(|| current_name.clone());
+                        ui.horizontal(|ui| {
+                            ui.label("Object name");
+                            let response = ui.add(
+                                egui::TextEdit::singleline(name_draft)
+                                    .desired_width(150.0)
+                                    .hint_text("Part name"),
+                            );
+                            if (response.lost_focus()
+                                || (response.has_focus()
+                                    && ui.input(|input| input.key_pressed(egui::Key::Enter))))
+                                && *name_draft != current_name
+                            {
+                                requested_object_rename = Some((id, name_draft.clone()));
+                            }
+                        });
+                    }
+                }
                 if !self.kind.parameter_names().is_empty() {
                     ui.label(
                         egui::RichText::new("Dimensions · mm")
@@ -4030,13 +4121,14 @@ impl CadApp {
                 ui.label(egui::RichText::new("Document").strong());
                 ui.label(egui::RichText::new(file_name(Path::new(&self.project_path))).small());
                 if ui.button("Save project").clicked() {
-                    self.save_project();
+                    requested_save_project = true;
                 }
                 if ui.button("Save project as…").clicked() {
-                    self.save_project_as();
+                    requested_save_project_as = true;
                 }
                     });
                 self.layer_name_drafts = layer_name_drafts;
+                self.object_name_drafts = object_name_drafts;
                 if create_layer_requested {
                     self.create_scene_layer();
                 }
@@ -4082,6 +4174,9 @@ impl CadApp {
                 for (id, visible) in requested_object_visibility {
                     self.set_scene_object_visibility(id, visible);
                 }
+                if let Some((id, name)) = requested_object_rename {
+                    self.rename_scene_object(id, name);
+                }
                 if let Some(id) = requested_delete {
                     self.delete_scene_object(id);
                 } else if let Some((id, additive)) = requested_selection {
@@ -4090,6 +4185,11 @@ impl CadApp {
                     } else {
                         self.load_scene_item_into_editor(id);
                     }
+                }
+                if requested_save_project_as {
+                    self.save_project_as();
+                } else if requested_save_project {
+                    self.save_project();
                 }
             });
     }
@@ -8640,6 +8740,7 @@ mod preview_tests {
             data: SceneObjectData {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
                 visible: true,
+                name: SceneObjectName::new("Test object").unwrap(),
                 id: 1,
                 model,
             },
@@ -8689,6 +8790,7 @@ mod preview_tests {
             data: SceneObjectData {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
                 visible: true,
+                name: SceneObjectName::new("Test object").unwrap(),
                 id: 1,
                 model,
             },
@@ -8787,6 +8889,7 @@ mod preview_tests {
             data: SceneObjectData {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
                 visible: true,
+                name: SceneObjectName::new("Test object").unwrap(),
                 id,
                 model: PrimitiveModel::new(PrimitiveKind::LineCurve, [0.0; 3]).unwrap(),
             },
@@ -8929,6 +9032,7 @@ mod preview_tests {
             data: SceneObjectData {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
                 visible: true,
+                name: SceneObjectName::new("Test object").unwrap(),
                 id,
                 model: PrimitiveModel::new(PrimitiveKind::PlanarSurface, [0.0; 3]).unwrap(),
             },
@@ -8998,6 +9102,7 @@ mod preview_tests {
             data: SceneObjectData {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
                 visible: true,
+                name: SceneObjectName::new("Test object").unwrap(),
                 id: 17,
                 model,
             },
@@ -9037,6 +9142,7 @@ mod preview_tests {
             data: SceneObjectData {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
                 visible: true,
+                name: SceneObjectName::new("Test object").unwrap(),
                 id: 1,
                 model,
             },
@@ -9074,6 +9180,7 @@ mod preview_tests {
             data: SceneObjectData {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
                 visible: true,
+                name: SceneObjectName::new("Test object").unwrap(),
                 id: 1,
                 model,
             },
@@ -9105,6 +9212,7 @@ mod preview_tests {
                 data: SceneObjectData {
                     layer_id: DEFAULT_SCENE_LAYER_ID,
                     visible: true,
+                    name: SceneObjectName::new("Test object").unwrap(),
                     id,
                     model: PrimitiveModel::new(PrimitiveKind::Box, [10.0, 8.0, 6.0]).unwrap(),
                 },
@@ -9204,6 +9312,7 @@ mod preview_tests {
                 SceneObjectData {
                     layer_id: DEFAULT_SCENE_LAYER_ID,
                     visible: true,
+                    name: SceneObjectName::new("Test object").unwrap(),
                     id: index as u64 + 1,
                     model: model.with_transform(transform).unwrap(),
                 }
@@ -9240,6 +9349,7 @@ mod preview_tests {
             scene_item_from_model(SceneObjectData {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
                 visible: true,
+                name: SceneObjectName::new("Test object").unwrap(),
                 id,
                 model,
             })
@@ -9317,6 +9427,7 @@ mod preview_tests {
             data: SceneObjectData {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
                 visible: true,
+                name: SceneObjectName::new("Test object").unwrap(),
                 id: 1,
                 model: PrimitiveModel::new(PrimitiveKind::Box, [2.0, 2.0, 2.0])
                     .unwrap()
@@ -9361,6 +9472,7 @@ mod preview_tests {
                 data: SceneObjectData {
                     layer_id: DEFAULT_SCENE_LAYER_ID,
                     visible: true,
+                    name: SceneObjectName::new("Test object").unwrap(),
                     id,
                     model: PrimitiveModel::new(PrimitiveKind::Box, [10.0, 8.0, 6.0]).unwrap(),
                 },
@@ -9408,18 +9520,21 @@ mod preview_tests {
         let first = SceneObjectData {
             layer_id: DEFAULT_SCENE_LAYER_ID,
             visible: true,
+            name: SceneObjectName::new("Test object").unwrap(),
             id: 1,
             model: PrimitiveModel::new(PrimitiveKind::Box, [10.0, 8.0, 6.0]).unwrap(),
         };
         let second = SceneObjectData {
             layer_id: DEFAULT_SCENE_LAYER_ID,
             visible: true,
+            name: SceneObjectName::new("Test object").unwrap(),
             id: 2,
             model: PrimitiveModel::new(PrimitiveKind::Sphere, [4.0, 0.0, 0.0]).unwrap(),
         };
         let third = SceneObjectData {
             layer_id: DEFAULT_SCENE_LAYER_ID,
             visible: true,
+            name: SceneObjectName::new("Test object").unwrap(),
             id: 3,
             model: PrimitiveModel::new(PrimitiveKind::Cylinder, [3.0, 8.0, 0.0]).unwrap(),
         };
@@ -9460,6 +9575,7 @@ mod preview_tests {
             after: SceneObjectData {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
                 visible: true,
+                name: SceneObjectName::new("Test object").unwrap(),
                 id: 1,
                 model: PrimitiveModel::new(PrimitiveKind::Box, [20.0, 12.0, 5.0]).unwrap(),
             },
@@ -9472,6 +9588,7 @@ mod preview_tests {
         let first_transformed = SceneObjectData {
             layer_id: DEFAULT_SCENE_LAYER_ID,
             visible: true,
+            name: SceneObjectName::new("Test object").unwrap(),
             id: first.id,
             model: first
                 .model
@@ -9484,6 +9601,7 @@ mod preview_tests {
         let second_transformed = SceneObjectData {
             layer_id: DEFAULT_SCENE_LAYER_ID,
             visible: true,
+            name: SceneObjectName::new("Test object").unwrap(),
             id: second.id,
             model: second
                 .model
@@ -9700,6 +9818,60 @@ mod preview_tests {
     }
 
     #[test]
+    fn object_names_are_editable_undoable_and_saved_with_copies() {
+        let box_model = PrimitiveModel::new(PrimitiveKind::Box, [10.0, 8.0, 6.0]).unwrap();
+        let sphere_model = PrimitiveModel::new(PrimitiveKind::Sphere, [4.0, 0.0, 0.0]).unwrap();
+        let mut app = CadApp::new();
+        app.scene_objects = vec![
+            scene_item_from_model(SceneObjectData::new(1, box_model)),
+            scene_item_from_model(SceneObjectData::new(2, sphere_model)),
+        ];
+        app.next_object_id = 3;
+
+        app.rename_scene_object(1, "  Center stone  ".into());
+        assert_eq!(app.scene_objects[0].data.name.as_str(), "Center stone");
+        app.rename_scene_object(2, "center STONE".into());
+        assert_eq!(app.scene_objects[1].data.name.as_str(), "center STONE");
+        app.rename_scene_object(2, "bad\nname".into());
+        assert_eq!(app.scene_objects[1].data.name.as_str(), "center STONE");
+        app.rename_scene_object(2, "x".repeat(65));
+        assert_eq!(app.scene_objects[1].data.name.as_str(), "center STONE");
+
+        app.undo_scene_edit();
+        assert_eq!(app.scene_objects[0].data.name.as_str(), "Center stone");
+        assert_eq!(app.scene_objects[1].data.name.as_str(), "Sphere 2");
+        app.undo_scene_edit();
+        assert_eq!(app.scene_objects[0].data.name.as_str(), "Box 1");
+        app.redo_scene_edit();
+        assert_eq!(app.scene_objects[0].data.name.as_str(), "Center stone");
+        app.redo_scene_edit();
+        assert_eq!(app.scene_objects[1].data.name.as_str(), "center STONE");
+
+        let (copies, next_id) = duplicate_scene_object_data(
+            &[app.scene_objects[0].data],
+            app.next_object_id,
+            [5.0, 0.0, 0.0],
+        )
+        .unwrap();
+        assert_eq!(copies[0].name.as_str(), "Center stone Copy 3");
+        let document = SceneDocument {
+            next_object_id: next_id,
+            objects: app
+                .scene_objects
+                .iter()
+                .map(|item| item.data)
+                .chain(copies)
+                .collect(),
+            next_layer_id: app.next_scene_layer_id,
+            active_layer_id: app.active_layer_id,
+            layers: app.scene_layers.clone(),
+        };
+        let reopened = SceneDocument::parse(&document.serialize().unwrap()).unwrap();
+        assert_eq!(reopened.objects[0].name.as_str(), "Center stone");
+        assert_eq!(reopened.objects[2].name.as_str(), "Center stone Copy 3");
+    }
+
+    #[test]
     fn layer_names_can_be_edited_and_invalid_names_are_rejected() {
         let mut app = CadApp::new();
         app.scene_layers.push(SceneLayerData {
@@ -9855,12 +10027,14 @@ mod preview_tests {
             scene_item_from_model(SceneObjectData {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
                 visible: true,
+                name: SceneObjectName::new("Test object").unwrap(),
                 id: 1,
                 model: mirrored,
             }),
             scene_item_from_model(SceneObjectData {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
                 visible: true,
+                name: SceneObjectName::new("Test object").unwrap(),
                 id: 2,
                 model: sphere,
             }),
@@ -9937,12 +10111,14 @@ mod preview_tests {
             scene_item_from_model(SceneObjectData {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
                 visible: true,
+                name: SceneObjectName::new("Test object").unwrap(),
                 id: 1,
                 model: mirrored,
             }),
             scene_item_from_model(SceneObjectData {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
                 visible: true,
+                name: SceneObjectName::new("Test object").unwrap(),
                 id: 2,
                 model: sphere,
             }),
