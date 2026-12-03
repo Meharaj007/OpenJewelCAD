@@ -141,6 +141,7 @@ struct CadApp {
     command_line: String,
     command_palette_open: bool,
     palette_focus_pending: bool,
+    new_project_confirm_open: bool,
     tool_search: String,
     boolean_enabled: bool,
     boolean_operation: BooleanOperation,
@@ -226,6 +227,7 @@ impl CadApp {
             command_line: String::new(),
             command_palette_open: false,
             palette_focus_pending: false,
+            new_project_confirm_open: false,
             tool_search: String::new(),
             boolean_enabled: false,
             boolean_operation: BooleanOperation::Difference,
@@ -252,38 +254,23 @@ impl CadApp {
         self.clear_scene_selection();
         self.interaction_mode = InteractionMode::Select;
         self.dragging_object_id = None;
-        self.kind = PrimitiveKind::Box;
-        self.parameters_mm = self.kind.defaults();
-        self.profile = PolygonProfile::default();
-        self.arc = ArcFeature::default();
-        self.line = LineFeature::default();
-        self.open_polyline = OpenPolylineFeature::default();
-        self.extrusion_direction = [0.0, 0.0, 1.0];
-        self.revolution_angle_deg = 360.0;
-        self.transform = TransformParams::IDENTITY;
-        self.material_density_g_cm3 = 0.0;
-        self.analysis = None;
-        self.preview_mesh = None;
+        self.reset_editor_tool();
         self.reset_view();
-        self.boolean_enabled = false;
-        self.boolean_operation = BooleanOperation::Difference;
-        self.tool_kind = PrimitiveKind::Sphere;
-        self.tool_parameters_mm = self.tool_kind.defaults();
-        self.tool_transform = TransformParams {
-            translation_mm: [5.0, 5.0, 1.0],
-            ..TransformParams::IDENTITY
-        };
-        self.array_enabled = false;
-        self.array_mode = PatternMode::Linear;
-        self.array_copies = 4;
-        self.array_step_mm = [8.0, 0.0, 0.0];
-        self.array_angle_step_deg = 45.0;
         self.project_path.clear();
+        self.command_line.clear();
         self.page = AppPage::Editor;
         self.set_status(
             "Blank canvas. Choose a tool, then click the viewport to place it.",
             false,
         );
+    }
+
+    fn request_new_project(&mut self) {
+        if self.scene_objects.is_empty() {
+            self.new_project();
+        } else {
+            self.new_project_confirm_open = true;
+        }
     }
 
     fn open_project(&mut self) {
@@ -412,28 +399,27 @@ impl CadApp {
         }
     }
 
-    fn save_project(&mut self) {
+    fn save_project(&mut self) -> bool {
         let path = self.project_path.trim();
         if path.is_empty() {
-            self.save_project_as();
-            return;
+            return self.save_project_as();
         }
-        self.write_project(PathBuf::from(path));
+        self.write_project(PathBuf::from(path))
     }
 
-    fn save_project_as(&mut self) {
+    fn save_project_as(&mut self) -> bool {
         let Some(mut path) = FileDialog::new()
             .add_filter("Open Jewel CAD project", &["ojcad"])
             .set_file_name("jewelry_box.ojcad")
             .save_file()
         else {
-            return;
+            return false;
         };
         if path.extension().is_none() {
             path.set_extension("ojcad");
         }
         self.project_path = path.to_string_lossy().into_owned();
-        self.write_project(path);
+        self.write_project(path)
     }
 
     fn export_current_mesh(&mut self, format: MeshExportFormat) {
@@ -485,7 +471,7 @@ impl CadApp {
         }
     }
 
-    fn write_project(&mut self, path: PathBuf) {
+    fn write_project(&mut self, path: PathBuf) -> bool {
         let result = (|| {
             if let Some(id) = self.selected_object_id {
                 let model = self.current_model()?;
@@ -502,6 +488,7 @@ impl CadApp {
             };
             save_scene(&path, &document)
         })();
+        let saved = result.is_ok();
         match result {
             Ok(()) => {
                 self.project_path = path.to_string_lossy().into_owned();
@@ -517,6 +504,7 @@ impl CadApp {
             }
             Err(error) => self.set_status(format!("Could not save project: {error}"), true),
         }
+        saved
     }
 
     fn regenerate(&mut self) {
@@ -620,6 +608,12 @@ impl CadApp {
         self.arc = ArcFeature::default();
         self.line = LineFeature::default();
         self.open_polyline = OpenPolylineFeature::default();
+        self.profile_rectangle_mm = [10.0, 10.0];
+        self.profile_polygon_sides = 6;
+        self.profile_polygon_radius_mm = 5.0;
+        self.revolve_inner_radius_mm = 3.0;
+        self.revolve_outer_radius_mm = 5.0;
+        self.revolve_height_mm = 5.0;
         self.extrusion_direction = [0.0, 0.0, 1.0];
         self.revolution_angle_deg = 360.0;
         self.transform = TransformParams::IDENTITY;
@@ -828,6 +822,13 @@ impl CadApp {
 impl eframe::App for CadApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         if self.page == AppPage::Editor
+            && !self.new_project_confirm_open
+            && !self.command_palette_open
+            && ui.input(|input| input.modifiers.command && input.key_pressed(egui::Key::N))
+        {
+            self.request_new_project();
+        }
+        if self.page == AppPage::Editor
             && ui.input(|input| input.modifiers.command && input.key_pressed(egui::Key::K))
         {
             self.command_palette_open = true;
@@ -846,6 +847,7 @@ impl eframe::App for CadApp {
                 self.show_editor(ui);
             }
         });
+        self.show_new_project_confirmation(ui.ctx());
         self.show_command_palette(ui.ctx());
     }
 }
@@ -1078,7 +1080,7 @@ impl CadApp {
                             self.open_project();
                         }
                         if ui.button("New").clicked() {
-                            self.new_project();
+                            self.request_new_project();
                         }
                     });
                 });
@@ -2320,6 +2322,50 @@ impl CadApp {
             "Tool changed. Profile points carry from curve to surface to solid.",
             false,
         );
+    }
+
+    fn show_new_project_confirmation(&mut self, context: &egui::Context) {
+        if !self.new_project_confirm_open {
+            return;
+        }
+
+        let mut open = self.new_project_confirm_open;
+        let mut action = None;
+        let mut cancelled = false;
+        egui::Window::new("Start a new project?")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(context, |ui| {
+                ui.label(format!(
+                    "This scene contains {} object(s). Save it before clearing the canvas?",
+                    self.scene_objects.len()
+                ));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Save and start new").clicked() {
+                        action = Some(true);
+                    }
+                    if ui.button("Discard and start new").clicked() {
+                        action = Some(false);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancelled = true;
+                    }
+                });
+            });
+        if cancelled {
+            open = false;
+        }
+        self.new_project_confirm_open = open;
+
+        if let Some(save_first) = action {
+            if !save_first || self.save_project() {
+                self.new_project_confirm_open = false;
+                self.new_project();
+            }
+        }
     }
 
     fn show_command_palette(&mut self, context: &egui::Context) {
