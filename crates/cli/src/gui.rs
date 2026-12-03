@@ -122,9 +122,17 @@ struct CopyViewportPreview {
     target_point_mm: Option<[f64; 3]>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CurveDrawingMode {
+    #[default]
+    Points,
+    Rectangle,
+}
+
 #[derive(Clone)]
 struct CurveDraft {
     kind: PrimitiveKind,
+    drawing_mode: CurveDrawingMode,
     view_index: usize,
     plane_right: [f64; 3],
     plane_up: [f64; 3],
@@ -167,7 +175,25 @@ impl CurveDraft {
         (radius_y.is_finite() && radius_y > 1e-8).then_some((radius_x, radius_y, axis_u, axis_v))
     }
 
+    fn rectangle_profile_points(&self) -> Option<[[f64; 2]; 4]> {
+        if self.points_mm.len() != 2 {
+            return None;
+        }
+        let opposite = self.local_point(self.points_mm[1]);
+        if opposite.iter().any(|value| !value.is_finite())
+            || opposite[0].abs() <= 1e-8
+            || opposite[1].abs() <= 1e-8
+        {
+            return None;
+        }
+        Some([[0.0, 0.0], [opposite[0], 0.0], opposite, [0.0, opposite[1]]])
+    }
+
     fn can_finish(&self) -> bool {
+        if self.drawing_mode == CurveDrawingMode::Rectangle {
+            return self.kind == PrimitiveKind::PolylineCurve
+                && self.rectangle_profile_points().is_some();
+        }
         match self.kind {
             PrimitiveKind::LineCurve => self.points_mm.len() == 2,
             PrimitiveKind::OpenPolylineCurve => (2..=64).contains(&self.points_mm.len()),
@@ -517,6 +543,7 @@ struct CadApp {
     interaction_mode: InteractionMode,
     copy_session: Option<CopySession>,
     curve_draft: Option<CurveDraft>,
+    curve_drawing_mode: CurveDrawingMode,
     scene_layers: Vec<SceneLayerData>,
     layer_name_drafts: BTreeMap<u64, String>,
     object_name_drafts: BTreeMap<u64, String>,
@@ -621,6 +648,7 @@ impl CadApp {
             interaction_mode: InteractionMode::Select,
             copy_session: None,
             curve_draft: None,
+            curve_drawing_mode: CurveDrawingMode::Points,
             dragging_object_id: None,
             dragging_gumball_handle: None,
             gumball_mode: GumballMode::Move,
@@ -1841,6 +1869,7 @@ impl CadApp {
 
     fn reset_editor_tool(&mut self) {
         self.curve_draft = None;
+        self.curve_drawing_mode = CurveDrawingMode::Points;
         self.kind = PrimitiveKind::Box;
         self.parameters_mm = self.kind.defaults();
         self.profile = PolygonProfile::default();
@@ -1910,6 +1939,7 @@ impl CadApp {
         self.dragging_gumball_handle = None;
         self.gumball_transform_drag = None;
         self.kind = model.kind;
+        self.curve_drawing_mode = CurveDrawingMode::Points;
         self.parameters_mm = model.values();
         self.profile = model.profile;
         self.arc = model.arc.unwrap_or_default();
@@ -2099,13 +2129,17 @@ impl CadApp {
             let (plane_right, plane_up) = camera.construction_plane_basis();
             self.curve_draft = Some(CurveDraft {
                 kind: self.kind,
+                drawing_mode: self.curve_drawing_mode,
                 view_index,
                 plane_right,
                 plane_up,
                 points_mm: vec![point_mm],
             });
             self.set_status(
-                match self.kind {
+                if self.curve_drawing_mode == CurveDrawingMode::Rectangle {
+                    "Rectangle first corner set · click the opposite corner."
+                } else {
+                    match self.kind {
                     PrimitiveKind::LineCurve => "Line start set · click the endpoint.",
                     PrimitiveKind::OpenPolylineCurve => {
                         "Polyline start set · click vertices, then Finish curve or double-click."
@@ -2118,6 +2152,7 @@ impl CadApp {
                         "Ellipse center set · click the major-axis endpoint."
                     }
                     _ => unreachable!(),
+                    }
                 },
                 false,
             );
@@ -2147,6 +2182,16 @@ impl CadApp {
             );
             return;
         }
+        if draft.drawing_mode == CurveDrawingMode::Rectangle
+            && draft.points_mm.len() >= 2
+            && !draft.can_finish()
+        {
+            self.set_status(
+                "Rectangle needs width and height · Ctrl+Z to choose a new opposite corner.",
+                true,
+            );
+            return;
+        }
         if draft.points_mm.len() >= 64 {
             self.set_status("A curve draft can contain at most 64 vertices.", true);
             return;
@@ -2154,12 +2199,21 @@ impl CadApp {
         draft.points_mm.push(point_mm);
         let point_count = draft.points_mm.len();
         let kind = draft.kind;
-        if matches!(
-            kind,
-            PrimitiveKind::LineCurve | PrimitiveKind::CircleCurve | PrimitiveKind::EllipseCurve
-        ) && draft.can_finish()
+        if draft.can_finish()
+            && (draft.drawing_mode == CurveDrawingMode::Rectangle
+                || matches!(
+                    kind,
+                    PrimitiveKind::LineCurve
+                        | PrimitiveKind::CircleCurve
+                        | PrimitiveKind::EllipseCurve
+                ))
         {
             self.finish_curve_draft();
+        } else if draft.drawing_mode == CurveDrawingMode::Rectangle && point_count == 2 {
+            self.set_status(
+                "Rectangle needs width and height · Ctrl+Z to choose a new opposite corner.",
+                true,
+            );
         } else if kind == PrimitiveKind::EllipseCurve && point_count == 2 {
             self.set_status(
                 "Ellipse major axis set · click the minor-axis distance.",
@@ -2190,6 +2244,17 @@ impl CadApp {
             return;
         };
         if !draft.can_finish() {
+            if draft.drawing_mode == CurveDrawingMode::Rectangle {
+                self.set_status(
+                    if draft.points_mm.len() < 2 {
+                        "Rectangle needs an opposite corner."
+                    } else {
+                        "Rectangle needs non-zero width and height."
+                    },
+                    true,
+                );
+                return;
+            }
             if draft.kind == PrimitiveKind::EllipseCurve && draft.points_mm.len() >= 3 {
                 self.set_status(
                     "The ellipse minor axis needs a non-zero distance from the major axis.",
@@ -3181,17 +3246,29 @@ impl CadApp {
                 );
                 ui.add_space(8.0);
                 let mut selected_kind = None;
+                let mut selected_rectangle = false;
                 egui::CollapsingHeader::new("1 · Curves")
                     .default_open(self.kind.is_curve())
                     .show(ui, |ui| {
                         if ui
                             .selectable_label(
-                                self.kind == PrimitiveKind::PolylineCurve,
+                                self.kind == PrimitiveKind::PolylineCurve
+                                    && self.curve_drawing_mode == CurveDrawingMode::Points,
                                 "Closed polyline",
                             )
                             .clicked()
                         {
                             selected_kind = Some(PrimitiveKind::PolylineCurve);
+                        }
+                        if ui
+                            .selectable_label(
+                                self.kind == PrimitiveKind::PolylineCurve
+                                    && self.curve_drawing_mode == CurveDrawingMode::Rectangle,
+                                "Rectangle",
+                            )
+                            .clicked()
+                        {
+                            selected_rectangle = true;
                         }
                         if ui
                             .selectable_label(self.kind == PrimitiveKind::LineCurve, "Line")
@@ -3314,6 +3391,9 @@ impl CadApp {
                     });
                 if let Some(kind) = selected_kind {
                     self.select_tool_kind(kind);
+                }
+                if selected_rectangle {
+                    self.select_rectangle_tool();
                 }
                 ui.add_space(12.0);
                 ui.separator();
@@ -4621,6 +4701,7 @@ impl CadApp {
     fn select_tool_kind(&mut self, kind: PrimitiveKind) {
         self.copy_session = None;
         self.curve_draft = None;
+        self.curve_drawing_mode = CurveDrawingMode::Points;
         let previous_kind = self.kind;
         if previous_kind == kind {
             if self.selected_object_id.is_some() {
@@ -4715,6 +4796,13 @@ impl CadApp {
         );
     }
 
+    fn select_rectangle_tool(&mut self) {
+        self.select_tool_kind(PrimitiveKind::PolylineCurve);
+        self.curve_drawing_mode = CurveDrawingMode::Rectangle;
+        self.interaction_mode = InteractionMode::Place;
+        self.set_status("Rectangle tool · click two opposite corners.", false);
+    }
+
     fn show_new_project_confirmation(&mut self, context: &egui::Context) {
         if !self.new_project_confirm_open {
             return;
@@ -4764,6 +4852,7 @@ impl CadApp {
             return;
         }
         let mut selected_kind = None;
+        let mut selected_rectangle = false;
         let mut open = self.command_palette_open;
         egui::Window::new("Find a modeling tool")
             .open(&mut open)
@@ -4790,10 +4879,14 @@ impl CadApp {
                         let mut section = "";
                         for (group, kind) in available_tools() {
                             let label = kind.display_name();
-                            if !query.is_empty()
-                                && !label.to_lowercase().contains(&query)
-                                && !group.to_lowercase().contains(&query)
-                            {
+                            let label_matches = query.is_empty()
+                                || label.to_lowercase().contains(&query)
+                                || group.to_lowercase().contains(&query);
+                            let rectangle_matches = *kind == PrimitiveKind::PolylineCurve
+                                && (query.is_empty()
+                                    || "rectangle".contains(&query)
+                                    || group.to_lowercase().contains(&query));
+                            if !label_matches && !rectangle_matches {
                                 continue;
                             }
                             if section != *group {
@@ -4801,11 +4894,31 @@ impl CadApp {
                                 ui.add_space(4.0);
                                 ui.label(egui::RichText::new(*group).small().color(ACCENT));
                             }
-                            if ui
-                                .selectable_label(self.kind == *kind, format!("  {label}"))
-                                .clicked()
+                            if label_matches {
+                                if ui
+                                    .selectable_label(
+                                        self.kind == *kind
+                                            && (kind != &PrimitiveKind::PolylineCurve
+                                                || self.curve_drawing_mode
+                                                    == CurveDrawingMode::Points),
+                                        format!("  {label}"),
+                                    )
+                                    .clicked()
+                                {
+                                    selected_kind = Some(*kind);
+                                }
+                            }
+                            if rectangle_matches
+                                && ui
+                                    .selectable_label(
+                                        self.kind == PrimitiveKind::PolylineCurve
+                                            && self.curve_drawing_mode
+                                                == CurveDrawingMode::Rectangle,
+                                        "  Rectangle",
+                                    )
+                                    .clicked()
                             {
-                                selected_kind = Some(*kind);
+                                selected_rectangle = true;
                             }
                         }
                         if !available_tools().iter().any(|(group, kind)| {
@@ -4813,21 +4926,26 @@ impl CadApp {
                             query.is_empty()
                                 || label.contains(&query)
                                 || group.to_lowercase().contains(&query)
-                        }) {
+                        }) && !(query.is_empty() || "rectangle".contains(&query))
+                        {
                             ui.label("No matching tools");
                         }
                     });
                 if ui.input(|input| input.key_pressed(egui::Key::Enter)) {
                     let query = self.tool_search.to_lowercase();
-                    selected_kind = available_tools()
-                        .iter()
-                        .find(|(group, kind)| {
-                            let label = kind.display_name().to_lowercase();
-                            query.is_empty()
-                                || label.contains(&query)
-                                || group.to_lowercase().contains(&query)
-                        })
-                        .map(|(_, kind)| *kind);
+                    if !query.is_empty() && "rectangle".contains(&query) {
+                        selected_rectangle = true;
+                    } else {
+                        selected_kind = available_tools()
+                            .iter()
+                            .find(|(group, kind)| {
+                                let label = kind.display_name().to_lowercase();
+                                query.is_empty()
+                                    || label.contains(&query)
+                                    || group.to_lowercase().contains(&query)
+                            })
+                            .map(|(_, kind)| *kind);
+                    }
                 }
                 ui.add_space(4.0);
                 ui.label(
@@ -4837,7 +4955,10 @@ impl CadApp {
                 );
             });
         self.command_palette_open = open;
-        if let Some(kind) = selected_kind {
+        if selected_rectangle {
+            self.select_rectangle_tool();
+            self.command_palette_open = false;
+        } else if let Some(kind) = selected_kind {
             self.select_tool_kind(kind);
             self.command_palette_open = false;
         }
@@ -4874,6 +4995,13 @@ impl CadApp {
                             Some(PrimitiveKind::OpenPolylineCurve) => {
                                 "Open polyline · click vertices, then finish"
                             }
+                            Some(PrimitiveKind::PolylineCurve)
+                                if self.curve_draft.as_ref().is_some_and(|draft| {
+                                    draft.drawing_mode == CurveDrawingMode::Rectangle
+                                }) =>
+                            {
+                                "Rectangle · click opposite corners"
+                            }
                             Some(PrimitiveKind::PolylineCurve) => {
                                 "Closed polyline · click profile points, then finish"
                             }
@@ -4888,6 +5016,9 @@ impl CadApp {
                             }
                             None if self.kind == PrimitiveKind::EllipseCurve => {
                                 "Ellipse · click center, major end, and minor-axis distance"
+                            }
+                            None if self.curve_drawing_mode == CurveDrawingMode::Rectangle => {
+                                "Rectangle · click two opposite corners"
                             }
                             _ => "Place · click canvas to add another",
                         }
@@ -5448,7 +5579,17 @@ impl CadApp {
             None
         };
         let mut copy_preview = self.copy_viewport_preview(hover_position);
-        if self.interaction_mode == InteractionMode::Place && self.curve_draft.is_none() {
+        if self.interaction_mode == InteractionMode::Place
+            && self.curve_draft.is_none()
+            && !matches!(
+                self.kind,
+                PrimitiveKind::LineCurve
+                    | PrimitiveKind::OpenPolylineCurve
+                    | PrimitiveKind::PolylineCurve
+                    | PrimitiveKind::CircleCurve
+                    | PrimitiveKind::EllipseCurve
+            )
+        {
             if let Some(position_mm) = hover_position.map(|point| point.position_mm) {
                 if let Ok(model) = self.current_model() {
                     if let Ok(preview) = placement_preview_item(model, position_mm) {
@@ -5466,6 +5607,7 @@ impl CadApp {
             &self.selected_object_ids,
             self.interaction_mode,
             self.kind,
+            self.curve_drawing_mode,
             hover_position,
             self.wireframe,
             self.grid_snap_enabled.then_some(self.grid_snap_spacing_mm),
@@ -5568,7 +5710,7 @@ impl CadApp {
                     ui.label(egui::RichText::new("Command:").strong().color(ACCENT));
                     let response = ui.add(
                         egui::TextEdit::singleline(&mut self.command_line)
-                            .hint_text("Box · Line · Move · Delete · Undo")
+                            .hint_text("Box · Line · Rectangle · Move · Delete · Undo")
                             .desired_width(f32::INFINITY),
                     );
                     submitted = response.lost_focus()
@@ -5593,6 +5735,10 @@ impl CadApp {
         let verb = words.next().unwrap_or_default().to_ascii_lowercase();
         let arguments: Vec<_> = words.collect();
         match verb.as_str() {
+            "rectangle" if arguments.is_empty() => {
+                self.select_rectangle_tool();
+                return;
+            }
             "undo" if arguments.is_empty() => {
                 if !self.undo_curve_draft_point() {
                     self.undo_scene_edit();
@@ -5846,7 +5992,7 @@ impl CadApp {
                     return;
                 }
                 self.set_status(
-                    "Unknown command. Try a tool name, Select, Copy, Move, Rotate, Scale, Finish, Undo, Redo, Top, Fit, or Save.",
+                    "Unknown command. Try a tool name, Rectangle, Select, Copy, Move, Rotate, Scale, Finish, Undo, Redo, Top, Fit, or Save.",
                     true,
                 );
                 return;
@@ -6857,7 +7003,15 @@ fn curve_model_from_draft(draft: &CurveDraft) -> Result<PrimitiveModel, Box<dyn 
                     model.with_open_polyline(Some(polyline))
                 }
                 PrimitiveKind::PolylineCurve => {
-                    let profile = PolygonProfile::from_points(&local_points)?;
+                    let profile_points = if draft.drawing_mode == CurveDrawingMode::Rectangle {
+                        draft
+                            .rectangle_profile_points()
+                            .ok_or("rectangle needs non-zero width and height")?
+                            .to_vec()
+                    } else {
+                        local_points
+                    };
+                    let profile = PolygonProfile::from_points(&profile_points)?;
                     model.with_profile(profile)
                 }
                 _ => unreachable!(),
@@ -7450,6 +7604,25 @@ fn curve_draft_preview_points(
             points.push(target);
         }
     }
+    if draft.drawing_mode == CurveDrawingMode::Rectangle && points.len() >= 2 {
+        let preview_draft = CurveDraft {
+            points_mm: points.clone(),
+            ..draft.clone()
+        };
+        if let Some(corners) = preview_draft.rectangle_profile_points() {
+            let origin = points[0];
+            let mut rectangle: Vec<_> = corners
+                .into_iter()
+                .map(|[u, v]| {
+                    std::array::from_fn(|axis| {
+                        origin[axis] + draft.plane_right[axis] * u + draft.plane_up[axis] * v
+                    })
+                })
+                .collect();
+            rectangle.push(rectangle[0]);
+            return rectangle;
+        }
+    }
     match draft.kind {
         PrimitiveKind::CircleCurve if points.len() >= 2 => {
             let center = points[0];
@@ -7503,6 +7676,7 @@ fn draw_scene_preview(
     selected_ids: &BTreeSet<u64>,
     mode: InteractionMode,
     active_kind: PrimitiveKind,
+    curve_drawing_mode: CurveDrawingMode,
     hover_position: Option<SnappedPoint>,
     wireframe: bool,
     grid_snap_spacing_mm: Option<f64>,
@@ -7730,6 +7904,11 @@ fn draw_scene_preview(
                             }
                         }
                         PrimitiveKind::OpenPolylineCurve => "Polyline point",
+                        PrimitiveKind::PolylineCurve
+                            if draft.drawing_mode == CurveDrawingMode::Rectangle =>
+                        {
+                            "Rectangle opposite corner"
+                        }
                         PrimitiveKind::PolylineCurve => "Profile point",
                         PrimitiveKind::CircleCurve => "Circle radius",
                         PrimitiveKind::EllipseCurve if draft.points_mm.len() == 1 => {
@@ -7749,6 +7928,12 @@ fn draw_scene_preview(
         );
     }
     let instruction = match mode {
+        InteractionMode::Place
+            if active_kind == PrimitiveKind::PolylineCurve
+                && curve_drawing_mode == CurveDrawingMode::Rectangle =>
+        {
+            "Rectangle · click two opposite corners · F3/F9 snapping applies".to_owned()
+        }
         InteractionMode::Place => match curve_draft.map(|draft| draft.kind) {
             Some(PrimitiveKind::LineCurve) => {
                 "Line · click start, then endpoint · Ctrl+Z removes a point".to_owned()
@@ -11037,6 +11222,7 @@ mod preview_tests {
             let end = camera.construction_plane_point([8.0, 4.0]).map(f64::from);
             let draft = CurveDraft {
                 kind: PrimitiveKind::LineCurve,
+                drawing_mode: CurveDrawingMode::Points,
                 view_index: 0,
                 plane_right,
                 plane_up,
@@ -11065,8 +11251,34 @@ mod preview_tests {
             assert!(shape.is_valid().unwrap());
             assert!((shape.length_mm().unwrap() - 85.0_f64.sqrt()).abs() < 1e-4);
 
+            let rectangle = CurveDraft {
+                kind: PrimitiveKind::PolylineCurve,
+                drawing_mode: CurveDrawingMode::Rectangle,
+                view_index: 0,
+                plane_right,
+                plane_up,
+                points_mm: vec![
+                    start,
+                    camera.construction_plane_point([8.0, 4.0]).map(f64::from),
+                ],
+            };
+            assert!(rectangle.can_finish());
+            let rectangle_model = curve_model_from_draft(&rectangle).unwrap();
+            assert_eq!(rectangle_model.profile.points().len(), 4);
+            assert!(rectangle_model
+                .profile
+                .points()
+                .iter()
+                .zip([[0.0, 0.0], [6.0, 0.0], [6.0, 7.0], [0.0, 7.0]])
+                .all(|(actual, expected)| (actual[0] - expected[0]).abs() < 1e-5
+                    && (actual[1] - expected[1]).abs() < 1e-5));
+            let rectangle_shape = rectangle_model.create_shape(&kernel).unwrap();
+            assert!(rectangle_shape.is_valid().unwrap());
+            assert!((rectangle_shape.length_mm().unwrap() - 26.0).abs() < 1e-4);
+
             let circle = CurveDraft {
                 kind: PrimitiveKind::CircleCurve,
+                drawing_mode: CurveDrawingMode::Points,
                 view_index: 0,
                 plane_right,
                 plane_up,
@@ -11084,6 +11296,7 @@ mod preview_tests {
 
             let ellipse = CurveDraft {
                 kind: PrimitiveKind::EllipseCurve,
+                drawing_mode: CurveDrawingMode::Points,
                 view_index: 0,
                 plane_right,
                 plane_up,
@@ -11228,9 +11441,110 @@ mod preview_tests {
     }
 
     #[test]
+    fn rectangle_command_draws_multiple_profiles_without_replacing_the_scene() {
+        let camera = scene_camera(
+            egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0)),
+            &[],
+            ViewportCameraState::for_preset(ViewPreset::Top),
+        );
+        let mut app = CadApp::new();
+        app.add_scene_model(PrimitiveModel::new(PrimitiveKind::Box, [2.0, 2.0, 2.0]).unwrap())
+            .unwrap();
+        app.run_editor_command("Rectangle");
+        assert_eq!(app.kind, PrimitiveKind::PolylineCurve);
+        assert_eq!(app.curve_drawing_mode, CurveDrawingMode::Rectangle);
+
+        app.handle_tool_viewport_click([10.0, 8.0, 0.0], camera, 0);
+        let draft = app.curve_draft.as_ref().unwrap();
+        assert_eq!(draft.points_mm.len(), 1);
+        assert_eq!(draft.drawing_mode, CurveDrawingMode::Rectangle);
+        let preview = curve_draft_preview_points(
+            draft,
+            Some(SnappedPoint {
+                position_mm: [4.0, 3.0, 0.0],
+                kind: SnapKind::Grid,
+            }),
+        );
+        assert_eq!(preview.len(), 5);
+        assert_eq!(preview[0], [10.0, 8.0, 0.0]);
+        assert_eq!(preview[1], [4.0, 8.0, 0.0]);
+        assert_eq!(preview[2], [4.0, 3.0, 0.0]);
+
+        app.handle_tool_viewport_click([4.0, 3.0, 0.0], camera, 0);
+        assert_eq!(app.scene_objects.len(), 2);
+        assert!(app.curve_draft.is_none());
+        let rectangle = app.scene_objects[1].data.model;
+        assert_eq!(rectangle.kind, PrimitiveKind::PolylineCurve);
+        assert_eq!(rectangle.transform.translation_mm, [10.0, 8.0, 0.0]);
+        assert_eq!(rectangle.profile.points().len(), 4);
+        assert_eq!(app.curve_drawing_mode, CurveDrawingMode::Rectangle);
+
+        app.handle_tool_viewport_click([20.0, 20.0, 0.0], camera, 0);
+        app.handle_tool_viewport_click([25.0, 26.0, 0.0], camera, 0);
+        assert_eq!(app.scene_objects.len(), 3);
+
+        let document = SceneDocument {
+            next_layer_id: DEFAULT_SCENE_LAYER_ID + 1,
+            active_layer_id: DEFAULT_SCENE_LAYER_ID,
+            layers: vec![SceneLayerData::default_layer()],
+            next_object_id: app.next_object_id,
+            next_group_id: app.next_group_id,
+            objects: app.scene_objects.iter().map(|item| item.data).collect(),
+        };
+        assert_eq!(
+            SceneDocument::parse(&document.serialize().unwrap()).unwrap(),
+            document
+        );
+    }
+
+    #[test]
+    fn rectangle_draft_rejects_zero_width_or_height() {
+        let draft = CurveDraft {
+            kind: PrimitiveKind::PolylineCurve,
+            drawing_mode: CurveDrawingMode::Rectangle,
+            view_index: 0,
+            plane_right: [1.0, 0.0, 0.0],
+            plane_up: [0.0, 1.0, 0.0],
+            points_mm: vec![[0.0, 0.0, 0.0], [5.0, 0.0, 0.0]],
+        };
+        assert!(!draft.can_finish());
+        assert!(curve_model_from_draft(&draft).is_err());
+    }
+
+    #[test]
+    fn rectangle_preview_uses_active_view_plane_and_two_corners() {
+        let draft = CurveDraft {
+            kind: PrimitiveKind::PolylineCurve,
+            drawing_mode: CurveDrawingMode::Rectangle,
+            view_index: 0,
+            plane_right: [1.0, 0.0, 0.0],
+            plane_up: [0.0, 0.0, 1.0],
+            points_mm: vec![[1.0, 2.0, 3.0]],
+        };
+        let preview = curve_draft_preview_points(
+            &draft,
+            Some(SnappedPoint {
+                position_mm: [4.0, 2.0, 8.0],
+                kind: SnapKind::None,
+            }),
+        );
+        assert_eq!(
+            preview,
+            vec![
+                [1.0, 2.0, 3.0],
+                [4.0, 2.0, 3.0],
+                [4.0, 2.0, 8.0],
+                [1.0, 2.0, 8.0],
+                [1.0, 2.0, 3.0],
+            ]
+        );
+    }
+
+    #[test]
     fn ellipse_viewport_preview_uses_a_perpendicular_minor_axis() {
         let draft = CurveDraft {
             kind: PrimitiveKind::EllipseCurve,
+            drawing_mode: CurveDrawingMode::Points,
             view_index: 0,
             plane_right: [1.0, 0.0, 0.0],
             plane_up: [0.0, 0.0, 1.0],
@@ -11254,6 +11568,7 @@ mod preview_tests {
     fn circle_viewport_preview_tracks_the_snapped_radius() {
         let draft = CurveDraft {
             kind: PrimitiveKind::CircleCurve,
+            drawing_mode: CurveDrawingMode::Points,
             view_index: 0,
             plane_right: [1.0, 0.0, 0.0],
             plane_up: [0.0, 0.0, 1.0],
@@ -11277,6 +11592,7 @@ mod preview_tests {
     fn ellipse_draft_rejects_a_zero_minor_axis() {
         let draft = CurveDraft {
             kind: PrimitiveKind::EllipseCurve,
+            drawing_mode: CurveDrawingMode::Points,
             view_index: 0,
             plane_right: [1.0, 0.0, 0.0],
             plane_up: [0.0, 1.0, 0.0],
