@@ -851,6 +851,59 @@ impl CadApp {
         );
     }
 
+    fn select_objects_by_type(&mut self) {
+        self.select_matching_objects(false);
+    }
+
+    fn select_similar_objects(&mut self) {
+        self.select_matching_objects(true);
+    }
+
+    fn select_matching_objects(&mut self, compare_feature_settings: bool) {
+        let Some(anchor_id) = self.selected_object_id else {
+            self.set_status("Select an object first.", false);
+            return;
+        };
+        let Some(anchor) = self
+            .scene_objects
+            .iter()
+            .find(|item| item.data.id == anchor_id)
+        else {
+            self.clear_scene_selection();
+            self.set_status("The selected object no longer exists.", true);
+            return;
+        };
+        if !anchor.layer_visible || anchor.layer_locked {
+            self.set_status("The selected object is hidden or locked.", false);
+            return;
+        }
+        let anchor_model = anchor.data.model;
+        let selected: BTreeSet<_> = self
+            .scene_objects
+            .iter()
+            .filter(|item| item.layer_visible && !item.layer_locked)
+            .filter(|item| {
+                if compare_feature_settings {
+                    models_are_similar(anchor_model, item.data.model)
+                } else {
+                    item.data.model.kind == anchor_model.kind
+                }
+            })
+            .map(|item| item.data.id)
+            .collect();
+        self.selected_object_ids = selected;
+        self.load_scene_item_properties(anchor_id);
+        let description = if compare_feature_settings {
+            "similar objects"
+        } else {
+            "objects of this type"
+        };
+        self.set_status(
+            format!("Selected {} {description}.", self.selected_object_ids.len()),
+            false,
+        );
+    }
+
     fn record_scene_edit(&mut self, edit: SceneEdit) {
         self.undo_stack.push(SceneHistoryEdit::Objects(edit));
         if self.undo_stack.len() > MAX_SCENE_HISTORY_STEPS {
@@ -2832,6 +2885,8 @@ impl CadApp {
         let mut requested_layer_rename = None;
         let mut requested_layer_delete = None;
         let mut requested_layer_selection = None;
+        let mut requested_select_by_type = false;
+        let mut requested_select_similar = false;
         let mut layer_name_drafts = self.layer_name_drafts.clone();
         let mut assign_selection_requested = false;
         egui::Frame::new()
@@ -2938,6 +2993,23 @@ impl CadApp {
                         .small()
                         .color(Color32::GRAY),
                 );
+                ui.horizontal(|ui| {
+                    let has_selected_object = self.selected_object_id.is_some();
+                    if ui
+                        .add_enabled(has_selected_object, egui::Button::new("Select type"))
+                        .on_hover_text("Select every visible, unlocked object made with the same tool")
+                        .clicked()
+                    {
+                        requested_select_by_type = true;
+                    }
+                    if ui
+                        .add_enabled(has_selected_object, egui::Button::new("Select similar"))
+                        .on_hover_text("Select objects with the same saved feature settings, ignoring placement")
+                        .clicked()
+                    {
+                        requested_select_similar = true;
+                    }
+                });
                 if self.scene_objects.is_empty() {
                     ui.label(egui::RichText::new("No objects yet · choose a tool and click Place").small().color(Color32::GRAY));
                 } else {
@@ -3912,6 +3984,12 @@ impl CadApp {
                 }
                 if let Some(layer_id) = requested_layer_selection {
                     self.select_objects_on_layer(layer_id);
+                }
+                if requested_select_by_type {
+                    self.select_objects_by_type();
+                }
+                if requested_select_similar {
+                    self.select_similar_objects();
                 }
                 if let Some(id) = requested_delete {
                     self.delete_scene_object(id);
@@ -7153,6 +7231,14 @@ fn scene_item_from_model(data: SceneObjectData) -> SceneItem {
     })
 }
 
+fn models_are_similar(left: PrimitiveModel, right: PrimitiveModel) -> bool {
+    let mut left = left;
+    let mut right = right;
+    left.transform = TransformParams::IDENTITY;
+    right.transform = TransformParams::IDENTITY;
+    left == right
+}
+
 fn build_scene_item(data: SceneObjectData) -> Result<SceneItem, Box<dyn Error>> {
     let model = data.model;
     let kernel = openjewelcad_cad_ffi::Kernel::from_environment()?;
@@ -9381,6 +9467,52 @@ mod preview_tests {
 
         assert_eq!(app.selected_object_ids, BTreeSet::from([1, 2]));
         assert_eq!(app.selected_object_id, Some(1));
+    }
+
+    #[test]
+    fn select_by_type_and_similar_match_the_expected_scene_objects() {
+        let box_model = PrimitiveModel::new(PrimitiveKind::Box, [10.0, 8.0, 6.0]).unwrap();
+        let moved_box = box_model
+            .with_transform(TransformParams {
+                translation_mm: [20.0, 0.0, 0.0],
+                rotation_deg: [0.0, 0.0, 45.0],
+                ..TransformParams::IDENTITY
+            })
+            .unwrap();
+        let different_box = PrimitiveModel::new(PrimitiveKind::Box, [12.0, 8.0, 6.0]).unwrap();
+        let sphere = PrimitiveModel::new(PrimitiveKind::Sphere, [5.0, 0.0, 0.0]).unwrap();
+        let mut app = CadApp::new();
+        app.scene_layers.extend([
+            SceneLayerData {
+                id: 2,
+                name: "Hidden".into(),
+                color_rgb: [88, 172, 222],
+                visible: false,
+                locked: false,
+            },
+            SceneLayerData {
+                id: 3,
+                name: "Locked".into(),
+                color_rgb: [191, 132, 219],
+                visible: true,
+                locked: true,
+            },
+        ]);
+        app.scene_objects = vec![
+            scene_item_from_model(SceneObjectData::new(1, box_model)),
+            scene_item_from_model(SceneObjectData::new(2, moved_box)),
+            scene_item_from_model(SceneObjectData::new(3, different_box)),
+            scene_item_from_model(SceneObjectData::new(4, sphere)),
+            scene_item_from_model(SceneObjectData::in_layer(5, box_model, 2)),
+            scene_item_from_model(SceneObjectData::in_layer(6, box_model, 3)),
+        ];
+        app.sync_scene_layer_state();
+        app.load_scene_item_into_editor(1);
+
+        app.select_objects_by_type();
+        assert_eq!(app.selected_object_ids, BTreeSet::from([1, 2, 3]));
+        app.select_similar_objects();
+        assert_eq!(app.selected_object_ids, BTreeSet::from([1, 2]));
     }
 
     #[test]

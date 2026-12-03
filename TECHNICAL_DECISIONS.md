@@ -344,3 +344,11 @@ Record accepted decisions here. Proposed items remain open until reviewed; do no
 - **Reason:** A multi-object CAD canvas needs scene organization and predictable object protection, and projects must reopen with the same working context.
 - **Trade-off:** Nested layers, per-object materials, and saved undo history remain future work. CLI editing continues to operate on single-feature version 21 files.
 - **Validation:** Round-trip tests cover multiple layers, active-layer persistence, visibility, locks, object assignment, and version 22/23 migration. UI tests cover layer selection, assignment, layer-deletion undo/redo, and visibility/lock behavior, including restoring earlier object history after deletion; Windows OCCT-backed CLI tests run when `OPENJEWELCAD_KERNEL_DLL` points at the built kernel.
+
+## TD-044 — Select objects by type and feature similarity
+
+- **Status:** Implemented for tool type and identical saved feature settings
+- **Decision:** Selection commands collect only visible, unlocked objects. Select by type matches the active object's `PrimitiveKind`. Select similar matches the complete saved feature model after replacing its placement transform with identity, so dimensions, profile data, Boolean settings, patterns, and material density must also match.
+- **Reason:** Designers need fast ways to gather repeated components across a multi-object scene without including hidden or locked geometry.
+- **Trade-off:** This first similarity rule is exact structural equality of feature settings; it does not infer geometric equivalence across different tools or dimensions, and it replaces rather than extends the current selection.
+- **Validation:** UI tests cover same-type objects with different dimensions, same-setting objects at different transforms, and hidden or locked exclusions.
