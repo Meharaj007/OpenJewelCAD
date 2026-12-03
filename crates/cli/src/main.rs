@@ -1918,7 +1918,7 @@ fn save_model(path: &Path, model: PrimitiveModel) -> Result<(), Box<dyn Error>> 
     Ok(())
 }
 
-const SCENE_PROJECT_VERSION: u32 = 26;
+const SCENE_PROJECT_VERSION: u32 = 27;
 const MAX_SCENE_OBJECTS: usize = 4096;
 const MAX_SCENE_LAYERS: usize = 128;
 const DEFAULT_SCENE_LAYER_ID: u64 = 1;
@@ -1998,6 +1998,7 @@ struct SceneObjectData {
     layer_id: u64,
     visible: bool,
     name: SceneObjectName,
+    group_id: Option<u64>,
 }
 
 impl SceneObjectData {
@@ -2008,6 +2009,7 @@ impl SceneObjectData {
             layer_id: DEFAULT_SCENE_LAYER_ID,
             visible: true,
             name: SceneObjectName::generated(id, model.kind),
+            group_id: None,
         }
     }
 
@@ -2018,6 +2020,7 @@ impl SceneObjectData {
             layer_id,
             visible: true,
             name: SceneObjectName::generated(id, model.kind),
+            group_id: None,
         }
     }
 }
@@ -2026,6 +2029,7 @@ impl SceneObjectData {
 struct SceneDocument {
     next_object_id: u64,
     objects: Vec<SceneObjectData>,
+    next_group_id: u64,
     next_layer_id: u64,
     active_layer_id: u64,
     layers: Vec<SceneLayerData>,
@@ -2036,6 +2040,7 @@ impl SceneDocument {
         Self {
             next_object_id: 1,
             objects: Vec::new(),
+            next_group_id: 1,
             next_layer_id: DEFAULT_SCENE_LAYER_ID + 1,
             active_layer_id: DEFAULT_SCENE_LAYER_ID,
             layers: vec![SceneLayerData::default_layer()],
@@ -2046,6 +2051,7 @@ impl SceneDocument {
         Self {
             next_object_id: 2,
             objects: vec![SceneObjectData::new(1, model)],
+            next_group_id: 1,
             next_layer_id: DEFAULT_SCENE_LAYER_ID + 1,
             active_layer_id: DEFAULT_SCENE_LAYER_ID,
             layers: vec![SceneLayerData::default_layer()],
@@ -2081,6 +2087,7 @@ impl SceneDocument {
             layer_id,
             visible: true,
             name: SceneObjectName::generated(id, model.kind),
+            group_id: None,
         });
         self.next_object_id = next_id;
         Ok(id)
@@ -2114,6 +2121,15 @@ impl SceneDocument {
                 .any(|object| object.id >= self.next_object_id)
         {
             return Err("next scene object ID must be greater than every saved object ID".into());
+        }
+        if self.next_group_id == 0
+            || self
+                .objects
+                .iter()
+                .filter_map(|object| object.group_id)
+                .any(|group_id| group_id >= self.next_group_id)
+        {
+            return Err("next_group_id must be greater than every saved group ID".into());
         }
         if self.layers.is_empty() || self.layers.len() > MAX_SCENE_LAYERS {
             return Err(
@@ -2155,8 +2171,8 @@ impl SceneDocument {
         }
 
         let mut contents = format!(
-            "OPENJEWELCAD_PROJECT={SCENE_PROJECT_VERSION}\nscene_object_count={}\nnext_object_id={}\nscene_layer_count={}\nnext_layer_id={}\nactive_layer_id={}\n",
-            self.objects.len(), self.next_object_id, self.layers.len(), self.next_layer_id, self.active_layer_id
+            "OPENJEWELCAD_PROJECT={SCENE_PROJECT_VERSION}\nscene_object_count={}\nnext_object_id={}\nnext_group_id={}\nscene_layer_count={}\nnext_layer_id={}\nactive_layer_id={}\n",
+            self.objects.len(), self.next_object_id, self.next_group_id, self.layers.len(), self.next_layer_id, self.active_layer_id
         );
         for (index, layer) in self.layers.iter().enumerate() {
             contents.push_str(&format!(
@@ -2170,11 +2186,12 @@ impl SceneDocument {
         }
         for (index, object) in self.objects.iter().enumerate() {
             contents.push_str(&format!(
-                "object_{index}_id={}\nobject_{index}_layer_id={}\nobject_{index}_visible={}\nobject_{index}_name_hex={}\nobject_{index}_model_hex={}\n",
+                "object_{index}_id={}\nobject_{index}_layer_id={}\nobject_{index}_visible={}\nobject_{index}_name_hex={}\nobject_{index}_group_id={}\nobject_{index}_model_hex={}\n",
                 object.id,
                 object.layer_id,
                 object.visible,
                 hex_encode(object.name.as_str().as_bytes()),
+                object.group_id.unwrap_or(0),
                 hex_encode(object.model.serialize().as_bytes())
             ));
         }
@@ -2210,6 +2227,15 @@ impl SceneDocument {
             .ok_or("project is missing next_object_id")?
             .parse::<u64>()
             .map_err(|_| "invalid next_object_id")?;
+        let next_group_id = if version >= 27 {
+            fields
+                .remove("next_group_id")
+                .ok_or("project is missing next_group_id")?
+                .parse::<u64>()
+                .map_err(|_| "invalid next_group_id")?
+        } else {
+            1
+        };
         let (layers, next_layer_id, active_layer_id) = if version == 22 {
             (
                 vec![SceneLayerData::default_layer()],
@@ -2361,12 +2387,26 @@ impl SceneDocument {
             } else {
                 SceneObjectName::generated(id, model.kind)
             };
+            let group_id = if version >= 27 {
+                match fields
+                    .remove(format!("object_{index}_group_id").as_str())
+                    .ok_or_else(|| format!("project is missing object_{index}_group_id"))?
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid object_{index}_group_id"))?
+                {
+                    0 => None,
+                    group_id => Some(group_id),
+                }
+            } else {
+                None
+            };
             objects.push(SceneObjectData {
                 id,
                 model,
                 layer_id,
                 visible,
                 name,
+                group_id,
             });
         }
         if !fields.is_empty() {
@@ -2379,9 +2419,18 @@ impl SceneDocument {
         if next_object_id == 0 || objects.iter().any(|object| object.id >= next_object_id) {
             return Err("next_object_id must be greater than every saved object ID".into());
         }
+        if next_group_id == 0
+            || objects
+                .iter()
+                .filter_map(|object| object.group_id)
+                .any(|group_id| group_id >= next_group_id)
+        {
+            return Err("next_group_id must be greater than every saved group ID".into());
+        }
         Ok(Self {
             next_object_id,
             objects,
+            next_group_id,
             next_layer_id,
             active_layer_id,
             layers,
@@ -2441,6 +2490,7 @@ fn load_scene(path: &Path) -> Result<SceneDocument, Box<dyn Error>> {
                 | "OPENJEWELCAD_PROJECT=24"
                 | "OPENJEWELCAD_PROJECT=25"
                 | "OPENJEWELCAD_PROJECT=26"
+                | "OPENJEWELCAD_PROJECT=27"
         )
     ) {
         SceneDocument::parse(&contents)
@@ -2489,6 +2539,7 @@ fn load_model(path: &Path) -> Result<PrimitiveModel, Box<dyn Error>> {
                 | "OPENJEWELCAD_PROJECT=24"
                 | "OPENJEWELCAD_PROJECT=25"
                 | "OPENJEWELCAD_PROJECT=26"
+                | "OPENJEWELCAD_PROJECT=27"
         )
     ) {
         let scene = SceneDocument::parse(&contents)?;
@@ -3956,7 +4007,7 @@ mod tests {
     }
 
     #[test]
-    fn scene_projects_migrate_versions_22_through_25_to_named_object_format() {
+    fn scene_projects_migrate_versions_22_through_26_to_grouped_object_format() {
         let model = PrimitiveModel::new(PrimitiveKind::Box, [2.0, 3.0, 4.0]).unwrap();
         let legacy_v22 = format!(
             "OPENJEWELCAD_PROJECT=22\nscene_object_count=1\nnext_object_id=2\nobject_0_id=1\nobject_0_model_hex={}\n",
@@ -3966,8 +4017,19 @@ mod tests {
         assert_eq!(migrated_v22.layers, vec![SceneLayerData::default_layer()]);
         assert_eq!(migrated_v22.objects[0].layer_id, DEFAULT_SCENE_LAYER_ID);
         assert_eq!(migrated_v22.objects[0].name.as_str(), "Box 1");
+        assert_eq!(migrated_v22.objects[0].group_id, None);
+        assert_eq!(migrated_v22.next_group_id, 1);
 
-        let source_v26 = SceneDocument::from_single(model).serialize().unwrap();
+        let source_v27 = SceneDocument::from_single(model).serialize().unwrap();
+        let source_v26 = source_v27
+            .replace("OPENJEWELCAD_PROJECT=27", "OPENJEWELCAD_PROJECT=26")
+            .replace("next_group_id=1\n", "")
+            .replace("object_0_group_id=0\n", "");
+        let migrated_v26 = SceneDocument::parse(&source_v26).unwrap();
+        assert_eq!(migrated_v26.objects[0].name.as_str(), "Box 1");
+        assert_eq!(migrated_v26.objects[0].group_id, None);
+        assert_eq!(migrated_v26.next_group_id, 1);
+
         let source_v25 = source_v26
             .replace("OPENJEWELCAD_PROJECT=26", "OPENJEWELCAD_PROJECT=25")
             .replace(
@@ -3983,6 +4045,7 @@ mod tests {
             );
         let migrated_v25 = SceneDocument::parse(&source_v25).unwrap();
         assert_eq!(migrated_v25.objects[0].name.as_str(), "Box 1");
+        assert_eq!(migrated_v25.objects[0].group_id, None);
 
         let source_v24 = source_v25
             .replace("OPENJEWELCAD_PROJECT=25", "OPENJEWELCAD_PROJECT=24")
@@ -3999,6 +4062,7 @@ mod tests {
         assert_eq!(migrated_v23.objects[0].layer_id, DEFAULT_SCENE_LAYER_ID);
         assert!(migrated_v23.objects[0].visible);
         assert_eq!(migrated_v23.objects[0].name.as_str(), "Box 1");
+        assert_eq!(migrated_v23.objects[0].group_id, None);
     }
 
     #[test]

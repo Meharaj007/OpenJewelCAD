@@ -209,6 +209,34 @@ impl SceneItem {
     }
 }
 
+fn expand_scene_selection_to_groups(
+    scene_objects: &[SceneItem],
+    selected_ids: &BTreeSet<u64>,
+) -> BTreeSet<u64> {
+    let mut expanded: BTreeSet<_> = scene_objects
+        .iter()
+        .filter(|item| selected_ids.contains(&item.data.id) && item.is_selectable())
+        .map(|item| item.data.id)
+        .collect();
+    let selected_group_ids: BTreeSet<_> = scene_objects
+        .iter()
+        .filter(|item| expanded.contains(&item.data.id))
+        .filter_map(|item| item.data.group_id)
+        .collect();
+    expanded.extend(
+        scene_objects
+            .iter()
+            .filter(|item| item.is_selectable())
+            .filter(|item| {
+                item.data
+                    .group_id
+                    .is_some_and(|id| selected_group_ids.contains(&id))
+            })
+            .map(|item| item.data.id),
+    );
+    expanded
+}
+
 #[derive(Clone)]
 enum SceneEdit {
     Add {
@@ -237,6 +265,9 @@ enum SceneEdit {
     },
     RenameObjects {
         changes: Vec<(u64, SceneObjectName, SceneObjectName)>,
+    },
+    SetGroup {
+        changes: Vec<(u64, Option<u64>, Option<u64>)>,
     },
     Move {
         deltas: Vec<(u64, [f64; 3])>,
@@ -326,6 +357,13 @@ impl SceneEdit {
                     }
                 }
             }
+            Self::SetGroup { changes } => {
+                for (id, before_group, after_group) in changes {
+                    if let Some(item) = scene_objects.iter_mut().find(|item| item.data.id == *id) {
+                        item.data.group_id = if forward { *after_group } else { *before_group };
+                    }
+                }
+            }
             Self::Move { deltas } => {
                 let direction = if forward { 1.0 } else { -1.0 };
                 for (id, delta) in deltas {
@@ -355,12 +393,15 @@ fn remove_scene_object(scene_objects: &mut Vec<SceneItem>, id: u64) {
 fn duplicate_scene_object_data(
     source_objects: &[SceneObjectData],
     next_object_id: u64,
+    next_group_id: u64,
     delta_mm: [f64; 3],
-) -> Result<(Vec<SceneObjectData>, u64), Box<dyn Error>> {
+) -> Result<(Vec<SceneObjectData>, u64, u64), Box<dyn Error>> {
     if delta_mm.iter().any(|delta| !delta.is_finite()) {
         return Err("copy offset values must be finite".into());
     }
     let mut next_id = next_object_id;
+    let mut next_group = next_group_id;
+    let mut group_map = BTreeMap::new();
     let mut copies = Vec::with_capacity(source_objects.len());
     for source in source_objects {
         let mut transform = source.model.transform;
@@ -377,21 +418,38 @@ fn duplicate_scene_object_data(
         next_id = id
             .checked_add(1)
             .ok_or("scene object ID space is exhausted")?;
+        let group_id = if let Some(source_group_id) = source.group_id {
+            let copied_group_id = if let Some(group_id) = group_map.get(&source_group_id) {
+                *group_id
+            } else {
+                let group_id = next_group;
+                next_group = group_id
+                    .checked_add(1)
+                    .ok_or("scene group ID space is exhausted")?;
+                group_map.insert(source_group_id, group_id);
+                group_id
+            };
+            Some(copied_group_id)
+        } else {
+            None
+        };
         copies.push(SceneObjectData {
             id,
             model,
             layer_id: source.layer_id,
             visible: true,
             name: source.name.copied_from(id),
+            group_id,
         });
     }
-    Ok((copies, next_id))
+    Ok((copies, next_id, next_group))
 }
 
 struct CadApp {
     page: AppPage,
     scene_objects: Vec<SceneItem>,
     next_object_id: u64,
+    next_group_id: u64,
     selected_object_id: Option<u64>,
     selected_object_ids: BTreeSet<u64>,
     interaction_mode: InteractionMode,
@@ -490,6 +548,7 @@ impl CadApp {
             page: AppPage::ProjectManager,
             scene_objects: Vec::new(),
             next_object_id: 1,
+            next_group_id: 1,
             scene_layers: vec![SceneLayerData::default_layer()],
             layer_name_drafts: BTreeMap::new(),
             object_name_drafts: BTreeMap::new(),
@@ -863,12 +922,13 @@ impl CadApp {
             return;
         };
         let layer_name = layer.name.clone();
-        let selected: BTreeSet<_> = self
+        let selected_ids: BTreeSet<_> = self
             .scene_objects
             .iter()
             .filter(|item| item.data.layer_id == layer_id && item.is_selectable())
             .map(|item| item.data.id)
             .collect();
+        let selected = expand_scene_selection_to_groups(&self.scene_objects, &selected_ids);
         if selected.is_empty() {
             self.set_status(format!("No selectable objects on {layer_name}."), false);
             return;
@@ -913,7 +973,7 @@ impl CadApp {
             return;
         }
         let anchor_model = anchor.data.model;
-        let selected: BTreeSet<_> = self
+        let selected_ids: BTreeSet<_> = self
             .scene_objects
             .iter()
             .filter(|item| item.is_selectable())
@@ -926,7 +986,8 @@ impl CadApp {
             })
             .map(|item| item.data.id)
             .collect();
-        self.selected_object_ids = selected;
+        self.selected_object_ids =
+            expand_scene_selection_to_groups(&self.scene_objects, &selected_ids);
         self.load_scene_item_properties(anchor_id);
         let description = if compare_feature_settings {
             "similar objects"
@@ -1010,6 +1071,73 @@ impl CadApp {
             format!("Renamed object {id} to {}.", candidate.as_str()),
             false,
         );
+    }
+
+    fn group_selected_scene_objects(&mut self) {
+        let selected: Vec<_> = self
+            .scene_objects
+            .iter()
+            .filter(|item| self.selected_object_ids.contains(&item.data.id) && item.is_selectable())
+            .collect();
+        if selected.len() < 2 {
+            self.set_status("Select at least two objects to group.", false);
+            return;
+        }
+        if selected.iter().any(|item| item.data.group_id.is_some()) {
+            self.set_status(
+                "Ungroup selected objects before creating a new group.",
+                false,
+            );
+            return;
+        }
+        let group_id = self.next_group_id;
+        let Some(next_group_id) = group_id.checked_add(1) else {
+            self.set_status("The scene group ID space is exhausted.", true);
+            return;
+        };
+        let changes = selected
+            .iter()
+            .map(|item| (item.data.id, None, Some(group_id)))
+            .collect::<Vec<_>>();
+        let count = changes.len();
+        let edit = SceneEdit::SetGroup { changes };
+        edit.apply(&mut self.scene_objects, true);
+        self.record_scene_edit(edit);
+        self.next_group_id = next_group_id;
+        self.refresh_editor_after_history();
+        self.set_status(
+            format!("Grouped {count} objects as Group {group_id}."),
+            false,
+        );
+    }
+
+    fn ungroup_selected_scene_objects(&mut self) {
+        let selected_group_ids: BTreeSet<_> = self
+            .scene_objects
+            .iter()
+            .filter(|item| self.selected_object_ids.contains(&item.data.id) && item.is_selectable())
+            .filter_map(|item| item.data.group_id)
+            .collect();
+        if selected_group_ids.is_empty() {
+            self.set_status("Select a grouped object to ungroup it.", false);
+            return;
+        }
+        let changes: Vec<_> = self
+            .scene_objects
+            .iter()
+            .filter_map(|item| {
+                item.data
+                    .group_id
+                    .filter(|group_id| selected_group_ids.contains(group_id))
+                    .map(|group_id| (item.data.id, Some(group_id), None))
+            })
+            .collect();
+        let count = changes.len();
+        let edit = SceneEdit::SetGroup { changes };
+        edit.apply(&mut self.scene_objects, true);
+        self.record_scene_edit(edit);
+        self.refresh_editor_after_history();
+        self.set_status(format!("Ungrouped {count} objects."), false);
     }
 
     fn apply_object_visibility_changes(&mut self, changes: Vec<(u64, bool, bool)>, verb: &str) {
@@ -1229,6 +1357,7 @@ impl CadApp {
                 self.object_name_drafts.clear();
                 self.next_scene_layer_id = document.next_layer_id;
                 self.active_layer_id = document.active_layer_id;
+                self.next_group_id = document.next_group_id;
                 self.scene_objects = document
                     .objects
                     .into_iter()
@@ -1289,6 +1418,7 @@ impl CadApp {
                 self.scene_objects.clear();
                 self.object_name_drafts.clear();
                 self.next_object_id = 1;
+                self.next_group_id = document.next_group_id;
                 self.scene_layers = document.layers.clone();
                 self.layer_name_drafts.clear();
                 self.next_scene_layer_id = document.next_layer_id;
@@ -1457,6 +1587,7 @@ impl CadApp {
             let document = SceneDocument {
                 next_object_id: self.next_object_id,
                 objects: self.scene_objects.iter().map(|item| item.data).collect(),
+                next_group_id: self.next_group_id,
                 next_layer_id: self.next_scene_layer_id,
                 active_layer_id: self.active_layer_id,
                 layers: self.scene_layers.clone(),
@@ -1517,6 +1648,7 @@ impl CadApp {
                             layer_id: before.layer_id,
                             visible: before.visible,
                             name: before.name,
+                            group_id: before.group_id,
                         };
                         if before != after {
                             self.record_scene_edit(SceneEdit::Replace { before, after });
@@ -1640,15 +1772,20 @@ impl CadApp {
     }
 
     fn load_scene_item_into_editor(&mut self, id: u64) {
-        if self
+        let Some(item) = self
             .scene_objects
             .iter()
-            .any(|item| item.data.id == id && !item.is_selectable())
-        {
+            .find(|item| item.data.id == id && item.is_selectable())
+        else {
             return;
+        };
+        let group_id = item.data.group_id;
+        self.selected_object_ids =
+            expand_scene_selection_to_groups(&self.scene_objects, &BTreeSet::from([id]));
+        if group_id.is_none() {
+            self.selected_object_ids.clear();
+            self.selected_object_ids.insert(id);
         }
-        self.selected_object_ids.clear();
-        self.selected_object_ids.insert(id);
         self.load_scene_item_properties(id);
     }
 
@@ -1707,15 +1844,33 @@ impl CadApp {
     }
 
     fn toggle_scene_selection(&mut self, id: u64) {
-        if self
+        let Some(item) = self
             .scene_objects
             .iter()
-            .any(|item| item.data.id == id && !item.is_selectable())
-        {
+            .find(|item| item.data.id == id && item.is_selectable())
+        else {
             return;
-        }
-        if self.selected_object_ids.remove(&id) {
-            if self.selected_object_id == Some(id) {
+        };
+        let group_id = item.data.group_id;
+        let member_ids = if let Some(group_id) = group_id {
+            self.scene_objects
+                .iter()
+                .filter(|item| item.is_selectable() && item.data.group_id == Some(group_id))
+                .map(|item| item.data.id)
+                .collect::<BTreeSet<_>>()
+        } else {
+            BTreeSet::from([id])
+        };
+        if member_ids
+            .iter()
+            .all(|member_id| self.selected_object_ids.contains(member_id))
+        {
+            self.selected_object_ids
+                .retain(|selected| !member_ids.contains(selected));
+            if self
+                .selected_object_id
+                .is_some_and(|active| member_ids.contains(&active))
+            {
                 if let Some(next_id) = self.selected_object_ids.iter().next().copied() {
                     self.load_scene_item_properties(next_id);
                 } else {
@@ -1724,10 +1879,13 @@ impl CadApp {
                     self.set_status("Selection cleared", false);
                 }
             } else {
-                self.set_status(format!("Removed object {id} from selection"), false);
+                self.set_status(
+                    format!("Removed {} object(s) from selection", member_ids.len()),
+                    false,
+                );
             }
         } else {
-            self.selected_object_ids.insert(id);
+            self.selected_object_ids.extend(member_ids.iter().copied());
             self.load_scene_item_properties(id);
             self.set_status(
                 format!("Selected {} objects", self.selected_object_ids.len()),
@@ -2009,14 +2167,18 @@ impl CadApp {
             );
             return false;
         }
-        let (copies, next_object_id) =
-            match duplicate_scene_object_data(sources, self.next_object_id, delta_mm) {
-                Ok(result) => result,
-                Err(error) => {
-                    self.set_status(format!("Could not copy selection: {error}"), true);
-                    return false;
-                }
-            };
+        let (copies, next_object_id, next_group_id) = match duplicate_scene_object_data(
+            sources,
+            self.next_object_id,
+            self.next_group_id,
+            delta_mm,
+        ) {
+            Ok(result) => result,
+            Err(error) => {
+                self.set_status(format!("Could not copy selection: {error}"), true);
+                return false;
+            }
+        };
         if copies.is_empty() {
             return false;
         }
@@ -2029,6 +2191,7 @@ impl CadApp {
             .extend(copies.iter().copied().map(scene_item_from_model));
         self.sync_scene_layer_state();
         self.next_object_id = next_object_id;
+        self.next_group_id = next_group_id;
         if select_copies {
             self.selected_object_ids = copies.iter().map(|object| object.id).collect();
             if let Some(first_id) = copies.first().map(|object| object.id) {
@@ -2247,6 +2410,7 @@ impl CadApp {
                 layer_id: before.layer_id,
                 visible: before.visible,
                 name: before.name,
+                group_id: before.group_id,
             };
             let replacement = build_scene_item(after)?;
             staged.push((index, before, after, replacement));
@@ -2999,6 +3163,8 @@ impl CadApp {
         let mut requested_layer_selection = None;
         let mut requested_select_by_type = false;
         let mut requested_select_similar = false;
+        let mut requested_group_selection = false;
+        let mut requested_ungroup_selection = false;
         let mut requested_hide_selection = false;
         let mut requested_show_hidden = false;
         let mut requested_object_visibility = Vec::new();
@@ -3126,6 +3292,37 @@ impl CadApp {
                     }
                 });
                 ui.horizontal(|ui| {
+                    let selected_items: Vec<_> = self
+                        .scene_objects
+                        .iter()
+                        .filter(|item| {
+                            self.selected_object_ids.contains(&item.data.id)
+                                && item.is_selectable()
+                        })
+                        .collect();
+                    let can_group = selected_items.len() >= 2
+                        && selected_items
+                            .iter()
+                            .all(|item| item.data.group_id.is_none());
+                    let can_ungroup = selected_items
+                        .iter()
+                        .any(|item| item.data.group_id.is_some());
+                    if ui
+                        .add_enabled(can_group, egui::Button::new("Group"))
+                        .on_hover_text("Keep the selected objects together")
+                        .clicked()
+                    {
+                        requested_group_selection = true;
+                    }
+                    if ui
+                        .add_enabled(can_ungroup, egui::Button::new("Ungroup"))
+                        .on_hover_text("Remove grouping from the selected group")
+                        .clicked()
+                    {
+                        requested_ungroup_selection = true;
+                    }
+                });
+                ui.horizontal(|ui| {
                     if ui
                         .add_enabled(
                             !self.selected_object_ids.is_empty(),
@@ -3169,10 +3366,13 @@ impl CadApp {
                                 "●",
                             );
                             let label = format!(
-                                "{} · {} · {} · {id}{}",
+                                "{} · {} · {} · {id}{}{}",
                                 item.data.name.as_str(),
                                 item.data.model.kind.display_name(),
                                 layer_name,
+                                item.data.group_id.map_or_else(String::new, |group_id| {
+                                    format!(" · Group {group_id}")
+                                }),
                                 if item.layer_locked { " 🔒" } else { "" }
                             );
                             let response = if item.is_selectable() {
@@ -4165,6 +4365,12 @@ impl CadApp {
                 if requested_select_similar {
                     self.select_similar_objects();
                 }
+                if requested_group_selection {
+                    self.group_selected_scene_objects();
+                }
+                if requested_ungroup_selection {
+                    self.ungroup_selected_scene_objects();
+                }
                 if requested_hide_selection {
                     self.hide_selected_scene_objects();
                 }
@@ -5050,12 +5256,15 @@ impl CadApp {
             return;
         }
         let window_select = end.x >= drag.start.x;
-        let selected = select_scene_objects_in_rect(
+        let selected_ids: BTreeSet<_> = select_scene_objects_in_rect(
             &self.scene_objects,
             camera,
             selection_rect,
             window_select,
-        );
+        )
+        .into_iter()
+        .collect();
+        let selected = expand_scene_selection_to_groups(&self.scene_objects, &selected_ids);
         if !drag.additive {
             self.clear_scene_selection();
         }
@@ -8741,6 +8950,7 @@ mod preview_tests {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
                 visible: true,
                 name: SceneObjectName::new("Test object").unwrap(),
+                group_id: None,
                 id: 1,
                 model,
             },
@@ -8791,6 +9001,7 @@ mod preview_tests {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
                 visible: true,
                 name: SceneObjectName::new("Test object").unwrap(),
+                group_id: None,
                 id: 1,
                 model,
             },
@@ -8890,6 +9101,7 @@ mod preview_tests {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
                 visible: true,
                 name: SceneObjectName::new("Test object").unwrap(),
+                group_id: None,
                 id,
                 model: PrimitiveModel::new(PrimitiveKind::LineCurve, [0.0; 3]).unwrap(),
             },
@@ -9033,6 +9245,7 @@ mod preview_tests {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
                 visible: true,
                 name: SceneObjectName::new("Test object").unwrap(),
+                group_id: None,
                 id,
                 model: PrimitiveModel::new(PrimitiveKind::PlanarSurface, [0.0; 3]).unwrap(),
             },
@@ -9103,6 +9316,7 @@ mod preview_tests {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
                 visible: true,
                 name: SceneObjectName::new("Test object").unwrap(),
+                group_id: None,
                 id: 17,
                 model,
             },
@@ -9143,6 +9357,7 @@ mod preview_tests {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
                 visible: true,
                 name: SceneObjectName::new("Test object").unwrap(),
+                group_id: None,
                 id: 1,
                 model,
             },
@@ -9181,6 +9396,7 @@ mod preview_tests {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
                 visible: true,
                 name: SceneObjectName::new("Test object").unwrap(),
+                group_id: None,
                 id: 1,
                 model,
             },
@@ -9213,6 +9429,7 @@ mod preview_tests {
                     layer_id: DEFAULT_SCENE_LAYER_ID,
                     visible: true,
                     name: SceneObjectName::new("Test object").unwrap(),
+                    group_id: None,
                     id,
                     model: PrimitiveModel::new(PrimitiveKind::Box, [10.0, 8.0, 6.0]).unwrap(),
                 },
@@ -9313,6 +9530,7 @@ mod preview_tests {
                     layer_id: DEFAULT_SCENE_LAYER_ID,
                     visible: true,
                     name: SceneObjectName::new("Test object").unwrap(),
+                    group_id: None,
                     id: index as u64 + 1,
                     model: model.with_transform(transform).unwrap(),
                 }
@@ -9323,6 +9541,7 @@ mod preview_tests {
             active_layer_id: DEFAULT_SCENE_LAYER_ID,
             layers: vec![SceneLayerData::default_layer()],
             next_object_id: 3,
+            next_group_id: 1,
             objects: transformed,
         };
         let reopened = SceneDocument::parse(&scene.serialize().unwrap()).unwrap();
@@ -9350,6 +9569,7 @@ mod preview_tests {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
                 visible: true,
                 name: SceneObjectName::new("Test object").unwrap(),
+                group_id: None,
                 id,
                 model,
             })
@@ -9428,6 +9648,7 @@ mod preview_tests {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
                 visible: true,
                 name: SceneObjectName::new("Test object").unwrap(),
+                group_id: None,
                 id: 1,
                 model: PrimitiveModel::new(PrimitiveKind::Box, [2.0, 2.0, 2.0])
                     .unwrap()
@@ -9473,6 +9694,7 @@ mod preview_tests {
                     layer_id: DEFAULT_SCENE_LAYER_ID,
                     visible: true,
                     name: SceneObjectName::new("Test object").unwrap(),
+                    group_id: None,
                     id,
                     model: PrimitiveModel::new(PrimitiveKind::Box, [10.0, 8.0, 6.0]).unwrap(),
                 },
@@ -9521,6 +9743,7 @@ mod preview_tests {
             layer_id: DEFAULT_SCENE_LAYER_ID,
             visible: true,
             name: SceneObjectName::new("Test object").unwrap(),
+            group_id: None,
             id: 1,
             model: PrimitiveModel::new(PrimitiveKind::Box, [10.0, 8.0, 6.0]).unwrap(),
         };
@@ -9528,6 +9751,7 @@ mod preview_tests {
             layer_id: DEFAULT_SCENE_LAYER_ID,
             visible: true,
             name: SceneObjectName::new("Test object").unwrap(),
+            group_id: None,
             id: 2,
             model: PrimitiveModel::new(PrimitiveKind::Sphere, [4.0, 0.0, 0.0]).unwrap(),
         };
@@ -9535,6 +9759,7 @@ mod preview_tests {
             layer_id: DEFAULT_SCENE_LAYER_ID,
             visible: true,
             name: SceneObjectName::new("Test object").unwrap(),
+            group_id: None,
             id: 3,
             model: PrimitiveModel::new(PrimitiveKind::Cylinder, [3.0, 8.0, 0.0]).unwrap(),
         };
@@ -9576,6 +9801,7 @@ mod preview_tests {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
                 visible: true,
                 name: SceneObjectName::new("Test object").unwrap(),
+                group_id: None,
                 id: 1,
                 model: PrimitiveModel::new(PrimitiveKind::Box, [20.0, 12.0, 5.0]).unwrap(),
             },
@@ -9589,6 +9815,7 @@ mod preview_tests {
             layer_id: DEFAULT_SCENE_LAYER_ID,
             visible: true,
             name: SceneObjectName::new("Test object").unwrap(),
+            group_id: None,
             id: first.id,
             model: first
                 .model
@@ -9602,6 +9829,7 @@ mod preview_tests {
             layer_id: DEFAULT_SCENE_LAYER_ID,
             visible: true,
             name: SceneObjectName::new("Test object").unwrap(),
+            group_id: None,
             id: second.id,
             model: second
                 .model
@@ -9766,6 +9994,7 @@ mod preview_tests {
 
         let document = SceneDocument {
             next_object_id: app.next_object_id,
+            next_group_id: app.next_group_id,
             objects: app.scene_objects.iter().map(|item| item.data).collect(),
             next_layer_id: app.next_scene_layer_id,
             active_layer_id: app.active_layer_id,
@@ -9818,6 +10047,92 @@ mod preview_tests {
     }
 
     #[test]
+    fn scene_groups_select_copy_persist_and_undo() {
+        let models = [
+            PrimitiveModel::new(PrimitiveKind::Box, [10.0, 8.0, 6.0]).unwrap(),
+            PrimitiveModel::new(PrimitiveKind::Sphere, [4.0, 0.0, 0.0]).unwrap(),
+            PrimitiveModel::new(PrimitiveKind::Cylinder, [3.0, 7.0, 0.0]).unwrap(),
+        ];
+        let mut app = CadApp::new();
+        app.scene_objects = models
+            .into_iter()
+            .enumerate()
+            .map(|(index, model)| {
+                scene_item_from_model(SceneObjectData::new(index as u64 + 1, model))
+            })
+            .collect();
+        app.next_object_id = 4;
+        app.selected_object_id = Some(1);
+        app.selected_object_ids = BTreeSet::from([1, 2]);
+
+        app.group_selected_scene_objects();
+        assert_eq!(app.scene_objects[0].data.group_id, Some(1));
+        assert_eq!(app.scene_objects[1].data.group_id, Some(1));
+        assert_eq!(app.scene_objects[2].data.group_id, None);
+        assert_eq!(app.next_group_id, 2);
+
+        app.clear_scene_selection();
+        app.load_scene_item_into_editor(2);
+        assert_eq!(app.selected_object_ids, BTreeSet::from([1, 2]));
+
+        app.undo_scene_edit();
+        assert!(app
+            .scene_objects
+            .iter()
+            .all(|item| item.data.group_id.is_none()));
+        app.redo_scene_edit();
+        assert_eq!(app.scene_objects[0].data.group_id, Some(1));
+        assert_eq!(app.scene_objects[1].data.group_id, Some(1));
+
+        app.ungroup_selected_scene_objects();
+        assert!(app
+            .scene_objects
+            .iter()
+            .all(|item| item.data.group_id.is_none()));
+        app.undo_scene_edit();
+        assert_eq!(app.scene_objects[0].data.group_id, Some(1));
+        assert_eq!(app.scene_objects[1].data.group_id, Some(1));
+
+        let sources: Vec<_> = app
+            .scene_objects
+            .iter()
+            .filter(|item| app.selected_object_ids.contains(&item.data.id))
+            .map(|item| item.data)
+            .collect();
+        let (copies, next_object_id, next_group_id) = duplicate_scene_object_data(
+            &sources,
+            app.next_object_id,
+            app.next_group_id,
+            [12.0, 0.0, 0.0],
+        )
+        .unwrap();
+        assert_eq!(copies.len(), 2);
+        assert_eq!(copies[0].group_id, Some(2));
+        assert_eq!(copies[1].group_id, Some(2));
+        assert_eq!(next_group_id, 3);
+
+        let document = SceneDocument {
+            next_object_id,
+            objects: app
+                .scene_objects
+                .iter()
+                .map(|item| item.data)
+                .chain(copies)
+                .collect(),
+            next_group_id,
+            next_layer_id: app.next_scene_layer_id,
+            active_layer_id: app.active_layer_id,
+            layers: app.scene_layers.clone(),
+        };
+        let reopened = SceneDocument::parse(&document.serialize().unwrap()).unwrap();
+        assert_eq!(reopened, document);
+        assert_eq!(reopened.objects[0].group_id, Some(1));
+        assert_eq!(reopened.objects[1].group_id, Some(1));
+        assert_eq!(reopened.objects[3].group_id, Some(2));
+        assert_eq!(reopened.objects[4].group_id, Some(2));
+    }
+
+    #[test]
     fn object_names_are_editable_undoable_and_saved_with_copies() {
         let box_model = PrimitiveModel::new(PrimitiveKind::Box, [10.0, 8.0, 6.0]).unwrap();
         let sphere_model = PrimitiveModel::new(PrimitiveKind::Sphere, [4.0, 0.0, 0.0]).unwrap();
@@ -9847,15 +10162,17 @@ mod preview_tests {
         app.redo_scene_edit();
         assert_eq!(app.scene_objects[1].data.name.as_str(), "center STONE");
 
-        let (copies, next_id) = duplicate_scene_object_data(
+        let (copies, next_id, next_group_id) = duplicate_scene_object_data(
             &[app.scene_objects[0].data],
             app.next_object_id,
+            app.next_group_id,
             [5.0, 0.0, 0.0],
         )
         .unwrap();
         assert_eq!(copies[0].name.as_str(), "Center stone Copy 3");
         let document = SceneDocument {
             next_object_id: next_id,
+            next_group_id,
             objects: app
                 .scene_objects
                 .iter()
@@ -10028,6 +10345,7 @@ mod preview_tests {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
                 visible: true,
                 name: SceneObjectName::new("Test object").unwrap(),
+                group_id: None,
                 id: 1,
                 model: mirrored,
             }),
@@ -10035,6 +10353,7 @@ mod preview_tests {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
                 visible: true,
                 name: SceneObjectName::new("Test object").unwrap(),
+                group_id: None,
                 id: 2,
                 model: sphere,
             }),
@@ -10081,6 +10400,7 @@ mod preview_tests {
             active_layer_id: DEFAULT_SCENE_LAYER_ID,
             layers: vec![SceneLayerData::default_layer()],
             next_object_id: app.next_object_id,
+            next_group_id: app.next_group_id,
             objects: app.scene_objects.iter().map(|item| item.data).collect(),
         };
         assert_eq!(
@@ -10112,6 +10432,7 @@ mod preview_tests {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
                 visible: true,
                 name: SceneObjectName::new("Test object").unwrap(),
+                group_id: None,
                 id: 1,
                 model: mirrored,
             }),
@@ -10119,6 +10440,7 @@ mod preview_tests {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
                 visible: true,
                 name: SceneObjectName::new("Test object").unwrap(),
+                group_id: None,
                 id: 2,
                 model: sphere,
             }),
@@ -10187,6 +10509,7 @@ mod preview_tests {
             active_layer_id: DEFAULT_SCENE_LAYER_ID,
             layers: vec![SceneLayerData::default_layer()],
             next_object_id: app.next_object_id,
+            next_group_id: app.next_group_id,
             objects: app.scene_objects.iter().map(|item| item.data).collect(),
         };
         assert_eq!(
@@ -10316,6 +10639,7 @@ mod preview_tests {
             active_layer_id: DEFAULT_SCENE_LAYER_ID,
             layers: vec![SceneLayerData::default_layer()],
             next_object_id: app.next_object_id,
+            next_group_id: app.next_group_id,
             objects: app.scene_objects.iter().map(|item| item.data).collect(),
         };
         assert_eq!(

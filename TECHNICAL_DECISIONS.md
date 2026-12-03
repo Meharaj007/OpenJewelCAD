@@ -368,3 +368,11 @@ Record accepted decisions here. Proposed items remain open until reviewed; do no
 - **Reason:** A scene manager should identify repeated jewelry parts by the designer's chosen name instead of only by tool type and ID.
 - **Trade-off:** Names are scene labels, not parametric feature names or dependency identifiers; nested object folders and group names remain future work.
 - **Validation:** UI tests cover rename validation, undo/redo, copy naming, and save/reopen; scene parsing migrates older scene versions.
+
+## TD-047 — Persist flat scene groups
+
+- **Status:** Implemented for Group/Ungroup, grouped selection, copied group membership, persistence, and session undo/redo
+- **Decision:** Upgrade desktop scene files to version 27 and persist an optional group ID per object plus the next available group ID. Group assigns one fresh ID to the visible, unlocked selected objects; Ungroup clears the memberships for any selected groups. Selecting one selectable group member selects its other selectable members, including viewport clicks, object-list selection, type/similar selection, and window selection. Copying grouped objects allocates new group IDs while keeping copied members together. Group edits participate in session undo/redo; older scene versions migrate with all objects ungrouped.
+- **Reason:** Designers need to organize related jewelry components and move or transform them as a selection without losing their individual feature definitions.
+- **Trade-off:** Groups are flat, unnamed, and have no independent visibility, locking, or saved history. Nested folders and named groups remain future work.
+- **Validation:** UI tests cover group selection, Group/Ungroup undo/redo, copying, and save/reopen; migration tests cover versions 22–26.
