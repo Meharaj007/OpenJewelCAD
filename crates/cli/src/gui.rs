@@ -140,6 +140,9 @@ enum SceneEdit {
         before: SceneObjectData,
         after: SceneObjectData,
     },
+    ReplaceMany {
+        changes: Vec<(SceneObjectData, SceneObjectData)>,
+    },
     Move {
         deltas: Vec<(u64, [f64; 3])>,
     },
@@ -169,6 +172,17 @@ impl SceneEdit {
                     .position(|item| item.data.id == target.id)
                 {
                     scene_objects[index] = scene_item_from_model(target);
+                }
+            }
+            Self::ReplaceMany { changes } => {
+                for (before, after) in changes {
+                    let target = if forward { *after } else { *before };
+                    if let Some(index) = scene_objects
+                        .iter()
+                        .position(|item| item.data.id == target.id)
+                    {
+                        scene_objects[index] = scene_item_from_model(target);
+                    }
                 }
             }
             Self::Move { deltas } => {
@@ -418,7 +432,13 @@ impl CadApp {
             .filter_map(|(id, old_translation)| {
                 let item = self.scene_objects.iter().find(|item| item.data.id == id)?;
                 let delta = std::array::from_fn(|axis| {
-                    item.data.model.transform.translation_mm[axis] - old_translation[axis]
+                    let model_delta =
+                        item.data.model.transform.translation_mm[axis] - old_translation[axis];
+                    if item.data.model.transform.mirror_axes[axis] {
+                        -model_delta
+                    } else {
+                        model_delta
+                    }
                 });
                 delta
                     .iter()
@@ -1049,6 +1069,58 @@ impl CadApp {
                 self.analysis = item.analysis;
             }
         }
+    }
+
+    fn transform_selected_scene_objects(
+        &mut self,
+        rotation_delta_deg: [f64; 3],
+        scale_factor: f64,
+    ) -> Result<usize, Box<dyn Error>> {
+        if self.selected_object_ids.is_empty() {
+            return Err("select one or more objects first".into());
+        }
+        if rotation_delta_deg.iter().any(|value| !value.is_finite()) {
+            return Err("rotation values must be finite degrees".into());
+        }
+        if !scale_factor.is_finite() || scale_factor <= 0.0 {
+            return Err("scale factor must be a finite positive value".into());
+        }
+        if rotation_delta_deg == [0.0; 3] && scale_factor == 1.0 {
+            return Ok(self.selected_object_ids.len());
+        }
+        let pivot = scene_selection_origin(&self.scene_objects, &self.selected_object_ids)
+            .ok_or("could not determine the selected objects' transform center")?
+            .map(f64::from);
+        let mut staged = Vec::new();
+        for (index, item) in self.scene_objects.iter().enumerate() {
+            if !self.selected_object_ids.contains(&item.data.id) {
+                continue;
+            }
+            let before = item.data;
+            let transform = transform_about_world_pivot(
+                before.model.transform,
+                pivot,
+                rotation_delta_deg,
+                scale_factor,
+            )?;
+            let after = SceneObjectData {
+                id: before.id,
+                model: before.model.with_transform(transform)?,
+            };
+            let replacement = build_scene_item(after)?;
+            staged.push((index, before, after, replacement));
+        }
+        let changes = staged
+            .iter()
+            .map(|(_, before, after, _)| (*before, *after))
+            .collect();
+        self.record_scene_edit(SceneEdit::ReplaceMany { changes });
+        let count = staged.len();
+        for (index, _, _, replacement) in staged {
+            self.scene_objects[index] = replacement;
+        }
+        self.refresh_editor_after_history();
+        Ok(count)
     }
 
     fn set_status(&mut self, message: impl Into<String>, is_error: bool) {
@@ -3213,7 +3285,7 @@ impl CadApp {
                     ui.label(egui::RichText::new("Command:").strong().color(ACCENT));
                     let response = ui.add(
                         egui::TextEdit::singleline(&mut self.command_line)
-                            .hint_text("Box · Move 1 0 0 · Undo · Redo · Top · Fit")
+                            .hint_text("Box · Move dx dy dz · Rotate x y z · Scale factor · Undo")
                             .desired_width(f32::INFINITY),
                     );
                     submitted = response.lost_focus()
@@ -3317,6 +3389,54 @@ impl CadApp {
                 self.set_status("Use Move dx dy dz after selecting an object.", true);
                 return;
             }
+            "rotate" if arguments.len() == 3 => {
+                let parsed: Result<Vec<f64>, _> =
+                    arguments.iter().map(|value| value.parse()).collect();
+                match parsed {
+                    Ok(values) if values.iter().all(|value| value.is_finite()) => {
+                        match self.transform_selected_scene_objects(
+                            [values[0], values[1], values[2]],
+                            1.0,
+                        ) {
+                            Ok(count) => self.set_status(
+                                format!(
+                                    "Rotated {count} selected object(s) by {:.3}, {:.3}, {:.3}° around their shared center.",
+                                    values[0], values[1], values[2]
+                                ),
+                                false,
+                            ),
+                            Err(error) => self.set_status(format!("Could not rotate selection: {error}"), true),
+                        }
+                    }
+                    _ => self.set_status("Rotate needs three finite angles in degrees.", true),
+                }
+                return;
+            }
+            "rotate" => {
+                self.set_status("Use Rotate x y z after selecting objects.", true);
+                return;
+            }
+            "scale" if arguments.len() == 1 => {
+                match arguments[0].parse::<f64>() {
+                    Ok(factor) if factor.is_finite() && factor > 0.0 => {
+                        match self.transform_selected_scene_objects([0.0; 3], factor) {
+                            Ok(count) => self.set_status(
+                                format!(
+                                    "Scaled {count} selected object(s) by {factor:.4} around their shared center."
+                                ),
+                                false,
+                            ),
+                            Err(error) => self.set_status(format!("Could not scale selection: {error}"), true),
+                        }
+                    }
+                    _ => self.set_status("Scale needs one finite positive factor.", true),
+                }
+                return;
+            }
+            "scale" => {
+                self.set_status("Use Scale factor after selecting objects.", true);
+                return;
+            }
             "fit" | "zoomextents" | "zoom-extents" => {
                 self.fit_viewports();
                 self.set_status("Zoom extents · the whole scene is fitted in view.", false);
@@ -3379,7 +3499,7 @@ impl CadApp {
                     return;
                 }
                 self.set_status(
-                    "Unknown command. Try a tool name, Select, Move, Undo, Redo, Top, Fit, or Save.",
+                    "Unknown command. Try a tool name, Select, Move, Rotate, Scale, Undo, Redo, Top, Fit, or Save.",
                     true,
                 );
                 return;
@@ -3990,12 +4110,99 @@ fn scene_camera(
     }
 }
 
+type RotationMatrix = [[f64; 3]; 3];
+
+fn transform_about_world_pivot(
+    mut transform: TransformParams,
+    pivot_world_mm: [f64; 3],
+    rotation_delta_deg: [f64; 3],
+    scale_factor: f64,
+) -> Result<TransformParams, Box<dyn Error>> {
+    let mirror_sign = transform
+        .mirror_axes
+        .map(|mirrored| if mirrored { -1.0 } else { 1.0 });
+    let pivot_before_mirror: [f64; 3] =
+        std::array::from_fn(|axis| pivot_world_mm[axis] * mirror_sign[axis]);
+    let delta = rotation_matrix_from_euler(rotation_delta_deg);
+    let delta_before_mirror = std::array::from_fn(|row| {
+        std::array::from_fn(|column| delta[row][column] * mirror_sign[row] * mirror_sign[column])
+    });
+    let current = rotation_matrix_from_euler(transform.rotation_deg);
+    let composed = multiply_rotation_matrices(delta_before_mirror, current);
+    let relative_translation = std::array::from_fn(|axis| {
+        (transform.translation_mm[axis] - pivot_before_mirror[axis]) * scale_factor
+    });
+    let rotated_translation = apply_rotation_matrix(delta_before_mirror, relative_translation);
+    transform.translation_mm =
+        std::array::from_fn(|axis| pivot_before_mirror[axis] + rotated_translation[axis]);
+    if rotation_delta_deg.iter().any(|angle| *angle != 0.0) {
+        transform.rotation_deg = euler_from_rotation_matrix(composed);
+    }
+    transform.uniform_scale *= scale_factor;
+    transform.validate()
+}
+
+fn rotation_matrix_from_euler(rotation_deg: [f64; 3]) -> RotationMatrix {
+    let [x, y, z] = rotation_deg.map(f64::to_radians);
+    let (sin_x, cos_x) = x.sin_cos();
+    let (sin_y, cos_y) = y.sin_cos();
+    let (sin_z, cos_z) = z.sin_cos();
+    [
+        [
+            cos_z * cos_y,
+            cos_z * sin_y * sin_x - sin_z * cos_x,
+            cos_z * sin_y * cos_x + sin_z * sin_x,
+        ],
+        [
+            sin_z * cos_y,
+            sin_z * sin_y * sin_x + cos_z * cos_x,
+            sin_z * sin_y * cos_x - cos_z * sin_x,
+        ],
+        [-sin_y, cos_y * sin_x, cos_y * cos_x],
+    ]
+}
+
+fn multiply_rotation_matrices(left: RotationMatrix, right: RotationMatrix) -> RotationMatrix {
+    std::array::from_fn(|row| {
+        std::array::from_fn(|column| {
+            (0..3)
+                .map(|inner| left[row][inner] * right[inner][column])
+                .sum()
+        })
+    })
+}
+
+fn apply_rotation_matrix(matrix: RotationMatrix, point: [f64; 3]) -> [f64; 3] {
+    std::array::from_fn(|row| {
+        matrix[row][0] * point[0] + matrix[row][1] * point[1] + matrix[row][2] * point[2]
+    })
+}
+
+fn euler_from_rotation_matrix(matrix: RotationMatrix) -> [f64; 3] {
+    let y = (-matrix[2][0]).clamp(-1.0, 1.0).asin();
+    let cosine_y = y.cos();
+    let (x, z) = if cosine_y.abs() > 1e-8 {
+        (
+            matrix[2][1].atan2(matrix[2][2]),
+            matrix[1][0].atan2(matrix[0][0]),
+        )
+    } else {
+        ((-matrix[1][2]).atan2(matrix[1][1]), 0.0)
+    };
+    [x.to_degrees(), y.to_degrees(), z.to_degrees()]
+}
+
 fn translate_scene_item(item: &mut SceneItem, delta_mm: [f64; 3]) -> bool {
     if delta_mm.iter().all(|delta| delta.abs() <= f64::EPSILON) {
         return false;
     }
     for axis in 0..3 {
-        item.data.model.transform.translation_mm[axis] += delta_mm[axis];
+        let model_delta = if item.data.model.transform.mirror_axes[axis] {
+            -delta_mm[axis]
+        } else {
+            delta_mm[axis]
+        };
+        item.data.model.transform.translation_mm[axis] += model_delta;
     }
     for point in &mut item.mesh.vertices {
         for axis in 0..3 {
@@ -4033,15 +4240,14 @@ fn scene_selection_origin(objects: &[SceneItem], selected_ids: &BTreeSet<u64>) -
         .iter()
         .filter(|item| selected_ids.contains(&item.data.id))
     {
-        for (axis, coordinate) in item
-            .data
-            .model
-            .transform
-            .translation_mm
-            .into_iter()
-            .enumerate()
-        {
-            center[axis] += coordinate as f32;
+        let transform = item.data.model.transform;
+        for (axis, coordinate) in transform.translation_mm.into_iter().enumerate() {
+            let world_coordinate = if transform.mirror_axes[axis] {
+                -coordinate
+            } else {
+                coordinate
+            };
+            center[axis] += world_coordinate as f32;
         }
         count += 1;
     }
@@ -6277,6 +6483,209 @@ mod preview_tests {
     }
 
     #[test]
+    fn group_rotation_and_scale_compose_about_the_shared_pivot() {
+        let original = TransformParams {
+            translation_mm: [5.0, 0.0, 0.0],
+            rotation_deg: [0.0, 0.0, 30.0],
+            uniform_scale: 1.25,
+            ..TransformParams::IDENTITY
+        };
+        let rotated =
+            transform_about_world_pivot(original, [2.5, 0.0, 0.0], [0.0, 0.0, 90.0], 1.0).unwrap();
+        for (actual, expected) in rotated.translation_mm.into_iter().zip([2.5, 2.5, 0.0]) {
+            assert!((actual - expected).abs() < 1e-9);
+        }
+        let expected_rotation = multiply_rotation_matrices(
+            rotation_matrix_from_euler([0.0, 0.0, 90.0]),
+            rotation_matrix_from_euler(original.rotation_deg),
+        );
+        let actual_rotation = rotation_matrix_from_euler(rotated.rotation_deg);
+        for (actual, expected) in actual_rotation
+            .iter()
+            .flatten()
+            .zip(expected_rotation.iter().flatten())
+        {
+            assert!((actual - expected).abs() < 1e-9);
+        }
+
+        let mixed_axis_delta = [13.0, -7.0, 22.0];
+        let mixed_axis_result =
+            transform_about_world_pivot(original, [2.5, 0.0, 0.0], mixed_axis_delta, 1.0).unwrap();
+        let expected_mixed_rotation = multiply_rotation_matrices(
+            rotation_matrix_from_euler(mixed_axis_delta),
+            rotation_matrix_from_euler(original.rotation_deg),
+        );
+        let actual_mixed_rotation = rotation_matrix_from_euler(mixed_axis_result.rotation_deg);
+        for (actual, expected) in actual_mixed_rotation
+            .iter()
+            .flatten()
+            .zip(expected_mixed_rotation.iter().flatten())
+        {
+            assert!((actual - expected).abs() < 1e-9);
+        }
+
+        let scaled = transform_about_world_pivot(original, [2.5, 0.0, 0.0], [0.0; 3], 2.0).unwrap();
+        assert_eq!(scaled.translation_mm, [7.5, 0.0, 0.0]);
+        assert_eq!(scaled.uniform_scale, 2.5);
+    }
+
+    #[test]
+    fn rotated_and_scaled_group_models_survive_scene_save_and_reopen() {
+        let models = [
+            PrimitiveModel::new(PrimitiveKind::Box, [8.0, 6.0, 2.0]).unwrap(),
+            PrimitiveModel::new(PrimitiveKind::Sphere, [3.0, 0.0, 0.0]).unwrap(),
+        ];
+        let pivot = [4.0, 0.0, 0.0];
+        let transformed = models
+            .into_iter()
+            .enumerate()
+            .map(|(index, model)| {
+                let transform = transform_about_world_pivot(
+                    TransformParams {
+                        translation_mm: [index as f64 * 8.0, 0.0, 0.0],
+                        ..model.transform
+                    },
+                    pivot,
+                    [0.0, 0.0, 45.0],
+                    1.5,
+                )
+                .unwrap();
+                SceneObjectData {
+                    id: index as u64 + 1,
+                    model: model.with_transform(transform).unwrap(),
+                }
+            })
+            .collect();
+        let scene = SceneDocument {
+            next_object_id: 3,
+            objects: transformed,
+        };
+        let reopened = SceneDocument::parse(&scene.serialize().unwrap()).unwrap();
+        assert_eq!(reopened, scene);
+    }
+
+    #[test]
+    fn selected_group_rotation_is_atomic_and_undoable() {
+        let mut app = CadApp::new();
+        app.scene_objects = [
+            (1, PrimitiveKind::Box, [0.0, 0.0, 0.0]),
+            (2, PrimitiveKind::Sphere, [10.0, 0.0, 0.0]),
+            (3, PrimitiveKind::Cylinder, [20.0, 0.0, 0.0]),
+        ]
+        .into_iter()
+        .map(|(id, kind, translation_mm)| {
+            let model = PrimitiveModel::new(kind, kind.defaults())
+                .unwrap()
+                .with_transform(TransformParams {
+                    translation_mm,
+                    ..TransformParams::IDENTITY
+                })
+                .unwrap();
+            scene_item_from_model(SceneObjectData { id, model })
+        })
+        .collect();
+        app.selected_object_id = Some(1);
+        app.selected_object_ids = BTreeSet::from([1, 2]);
+
+        assert_eq!(
+            app.transform_selected_scene_objects([0.0, 0.0, 90.0], 1.0)
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            app.scene_objects[0].data.model.transform.translation_mm,
+            [5.0, -5.0, 0.0]
+        );
+        assert_eq!(
+            app.scene_objects[1].data.model.transform.translation_mm,
+            [5.0, 5.0, 0.0]
+        );
+        assert_eq!(
+            app.scene_objects[2].data.model.transform.translation_mm,
+            [20.0, 0.0, 0.0]
+        );
+        assert_eq!(app.undo_stack.len(), 1);
+
+        app.undo_scene_edit();
+        assert_eq!(
+            app.scene_objects[0].data.model.transform.rotation_deg,
+            [0.0; 3]
+        );
+        assert_eq!(
+            app.scene_objects[0].data.model.transform.translation_mm,
+            [0.0; 3]
+        );
+        assert_eq!(
+            app.scene_objects[1].data.model.transform.translation_mm,
+            [10.0, 0.0, 0.0]
+        );
+        app.redo_scene_edit();
+        assert_eq!(
+            app.scene_objects[0].data.model.transform.translation_mm,
+            [5.0, -5.0, 0.0]
+        );
+        assert_eq!(
+            app.scene_objects[1].data.model.transform.translation_mm,
+            [5.0, 5.0, 0.0]
+        );
+    }
+
+    #[test]
+    fn mirrored_group_transform_uses_visible_world_coordinates() {
+        let mirrored = TransformParams {
+            translation_mm: [5.0, 0.0, 0.0],
+            mirror_axes: [true, false, false],
+            ..TransformParams::IDENTITY
+        };
+        let rotated =
+            transform_about_world_pivot(mirrored, [-5.0, 0.0, 0.0], [0.0, 0.0, 90.0], 1.0).unwrap();
+        let result_rotation = rotation_matrix_from_euler(rotated.rotation_deg);
+        let expected_rotation = rotation_matrix_from_euler([0.0, 0.0, -90.0]);
+        for (actual, expected) in result_rotation
+            .iter()
+            .flatten()
+            .zip(expected_rotation.iter().flatten())
+        {
+            assert!((actual - expected).abs() < 1e-9);
+        }
+
+        let mut items = vec![SceneItem {
+            data: SceneObjectData {
+                id: 1,
+                model: PrimitiveModel::new(PrimitiveKind::Box, [2.0, 2.0, 2.0])
+                    .unwrap()
+                    .with_transform(mirrored)
+                    .unwrap(),
+            },
+            mesh: PreviewMesh {
+                vertices: vec![[-5.0, 0.0, 0.0]],
+                faces: Vec::new(),
+            },
+            analysis: None,
+        }];
+        assert_eq!(
+            scene_selection_origin(&items, &BTreeSet::from([1])),
+            Some([-5.0, 0.0, 0.0])
+        );
+        assert!(translate_scene_item(&mut items[0], [2.0, 0.0, 0.0]));
+        assert_eq!(
+            items[0].data.model.transform.translation_mm,
+            [3.0, 0.0, 0.0]
+        );
+        assert_eq!(items[0].mesh.vertices[0], [-3.0, 0.0, 0.0]);
+
+        let edit = SceneEdit::Move {
+            deltas: vec![(1, [2.0, 0.0, 0.0])],
+        };
+        edit.apply(&mut items, false);
+        assert_eq!(
+            items[0].data.model.transform.translation_mm,
+            [5.0, 0.0, 0.0]
+        );
+        assert_eq!(items[0].mesh.vertices[0], [-5.0, 0.0, 0.0]);
+    }
+
+    #[test]
     fn scene_move_history_undoes_and_redoes_group_translation() {
         let mut items = (1..=3)
             .map(|id| SceneItem {
@@ -6380,6 +6789,36 @@ mod preview_tests {
         assert_eq!(items[0].data.model.values(), [20.0, 12.0, 5.0]);
         replaced.apply(&mut items, false);
         assert_eq!(items[0].data.model.values(), [10.0, 8.0, 6.0]);
+
+        let first_transformed = SceneObjectData {
+            id: first.id,
+            model: first
+                .model
+                .with_transform(TransformParams {
+                    rotation_deg: [0.0, 0.0, 45.0],
+                    ..first.model.transform
+                })
+                .unwrap(),
+        };
+        let second_transformed = SceneObjectData {
+            id: second.id,
+            model: second
+                .model
+                .with_transform(TransformParams {
+                    uniform_scale: 1.5,
+                    ..second.model.transform
+                })
+                .unwrap(),
+        };
+        let group_transform = SceneEdit::ReplaceMany {
+            changes: vec![(first, first_transformed), (second, second_transformed)],
+        };
+        group_transform.apply(&mut items, true);
+        assert_eq!(items[0].data.model.transform.rotation_deg[2], 45.0);
+        assert_eq!(items[1].data.model.transform.uniform_scale, 1.5);
+        group_transform.apply(&mut items, false);
+        assert_eq!(items[0].data.model.transform.rotation_deg, [0.0; 3]);
+        assert_eq!(items[1].data.model.transform.uniform_scale, 1.0);
     }
 
     #[test]

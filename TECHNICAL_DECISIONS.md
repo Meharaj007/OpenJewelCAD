@@ -252,9 +252,9 @@ Record accepted decisions here. Proposed items remain open until reviewed; do no
 ## TD-032 — Support group selection and transforms
 
 - **Status:** Implemented for click, window, and crossing selection
-- **Decision:** Keep one active object for property editing and measurement, while storing a set of selected object IDs for viewport highlighting and group movement. Shift/Ctrl-click toggles membership; left-to-right box drags select fully enclosed objects and right-to-left drags select crossing geometry. Dragging or the `Move dx dy dz` command translates the whole selection.
+- **Decision:** Keep one active object for property editing and measurement, while storing a set of selected object IDs for viewport highlighting and group transforms. Shift/Ctrl-click toggles membership; left-to-right box drags select fully enclosed objects and right-to-left drags select crossing geometry. Dragging or `Move dx dy dz` translates the selection; `Rotate x y z` and `Scale factor` rotate or uniformly scale it around the shared object-origin center.
 - **Reason:** Designers routinely position related stones, prongs, and setting parts together while retaining per-object parametric properties.
-- **Trade-off:** The move gumball currently constrains translation to world X/Y/Z; lasso selection and gumball rotation/scale remain unimplemented.
+- **Trade-off:** The move gumball currently constrains translation to world X/Y/Z; lasso selection and viewport rotation/scale handles remain unimplemented.
 - **Validation:** Rust tests verify that group translation updates every selected object's saved transform and preview coordinates while leaving unselected objects unchanged; the full CLI suite is run for this change.
 
 ## TD-033 — Add a world-axis move gumball
@@ -262,13 +262,13 @@ Record accepted decisions here. Proposed items remain open until reviewed; do no
 - **Status:** Implemented for single and group translation
 - **Decision:** Show color-coded world X, Y, and Z move handles at the average transform origin of the selected objects in each viewport. Dragging a handle projects pointer motion onto that axis and translates the entire selection; free dragging and numeric movement remain available.
 - **Reason:** Axis-constrained viewport movement makes precise object placement direct and familiar to CAD users.
-- **Trade-off:** This gumball only translates. Rotation, scaling, plane handles, transform snapping, and lasso selection remain future work.
+- **Trade-off:** This gumball only translates. Numeric group rotation/uniform scale are available, but viewport rotation/scale and plane handles, transform snapping, and lasso selection remain future work.
 - **Validation:** UI geometry tests cover visible-axis picking, axis-constrained screen-to-world deltas, and hidden axes; the full CLI test suite and Release build are run.
 
 ## TD-034 — Add bounded session undo/redo for scene edits
 
 - **Status:** Implemented for common object edits
-- **Decision:** Keep a 48-step in-memory command stack for object placement, deletion, regeneration, and translation. Store model data for add/delete/rebuild operations and per-object translation deltas for moves. Clear history when creating or opening a project; expose undo/redo through Ctrl+Z/Ctrl+Y, command-bar commands, and toolbar buttons.
+- **Decision:** Keep a 48-step in-memory command stack for object placement, deletion, regeneration, translation, rotation, and scaling. Store model snapshots for add/delete/rebuild/group-transform operations and per-object world translation deltas for moves. Clear history when creating or opening a project; expose undo/redo through Ctrl+Z/Ctrl+Y, command-bar commands, and toolbar buttons.
 - **Reason:** CAD users need to recover from common editing mistakes without restarting a scene, while keeping undo responsive for group moves.
 - **Trade-off:** History is session-only and does not yet cover every property edit or persist with the project. A full transaction/feature-history system remains a separate architecture milestone.
 - **Validation:** Rust tests cover reversible group translations and scene-command application; all CLI tests and the Windows Release build are run.
@@ -288,3 +288,11 @@ Record accepted decisions here. Proposed items remain open until reviewed; do no
 - **Reason:** Designers need repeatable placement and alignment from the blank canvas without having to enter every location numerically.
 - **Trade-off:** Snapping currently applies to tool placement only. Solid topology snaps, curve midpoints/centers, and snapping during transforms remain future work.
 - **Validation:** UI geometry tests cover grid mapping on Top/Front/Right, exact curve-vertex priority, and grid fallback; all 49 CLI tests and the Windows Release build are run.
+
+## TD-037 — Transform a selected group around its shared center
+
+- **Status:** Implemented for numeric group rotation and uniform scale
+- **Decision:** Add `Rotate x y z` and `Scale factor` command-bar operations for the current selection. Both operate around the average selected object origin, compose with each object's existing Euler rotation and scale, account for world-plane mirrors, regenerate all selected objects before applying any changes, and store the group change as a single undoable scene edit.
+- **Reason:** Group editing should preserve the relative layout of selected jewelry components and remain correct after save/reopen.
+- **Trade-off:** Rotation and scale are command-driven; the viewport gumball still provides translation only. Per-object non-uniform scaling remains unsupported.
+- **Validation:** UI geometry tests cover pivot math, rotation composition, mirror-aware coordinates, group translation undo, and multi-object transform history; all CLI tests and the Windows Release build are run.
