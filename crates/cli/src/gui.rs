@@ -189,6 +189,27 @@ impl CurveDraft {
         Some([[0.0, 0.0], [opposite[0], 0.0], opposite, [0.0, opposite[1]]])
     }
 
+    fn arc_geometry(&self) -> Option<(f64, ArcFeature)> {
+        if self.points_mm.len() != 3 {
+            return None;
+        }
+        let start = self.local_point(self.points_mm[1]);
+        let end = self.local_point(self.points_mm[2]);
+        let radius = start[0].hypot(start[1]);
+        if !radius.is_finite() || radius <= 1e-8 || end[0].hypot(end[1]) <= 1e-8 {
+            return None;
+        }
+        let start_angle = start[1].atan2(start[0]).to_degrees();
+        let end_angle = end[1].atan2(end[0]).to_degrees();
+        let sweep_angle = (end_angle - start_angle).rem_euclid(360.0);
+        if sweep_angle <= 1e-7 || sweep_angle >= 360.0 - 1e-7 {
+            return None;
+        }
+        ArcFeature::new(start_angle, sweep_angle)
+            .ok()
+            .map(|arc| (radius, arc))
+    }
+
     fn can_finish(&self) -> bool {
         if self.drawing_mode == CurveDrawingMode::Rectangle {
             return self.kind == PrimitiveKind::PolylineCurve
@@ -208,6 +229,7 @@ impl CurveDraft {
             PrimitiveKind::EllipseCurve => {
                 self.points_mm.len() == 3 && self.ellipse_axes().is_some()
             }
+            PrimitiveKind::ArcCurve => self.arc_geometry().is_some(),
             _ => false,
         }
     }
@@ -2094,7 +2116,8 @@ impl CadApp {
             | PrimitiveKind::OpenPolylineCurve
             | PrimitiveKind::PolylineCurve
             | PrimitiveKind::CircleCurve
-            | PrimitiveKind::EllipseCurve => {
+            | PrimitiveKind::EllipseCurve
+            | PrimitiveKind::ArcCurve => {
                 self.add_curve_draft_point(point_mm, camera, view_index);
             }
             _ => self.place_current_tool_at(point_mm),
@@ -2151,6 +2174,7 @@ impl CadApp {
                     PrimitiveKind::EllipseCurve => {
                         "Ellipse center set · click the major-axis endpoint."
                     }
+                    PrimitiveKind::ArcCurve => "Arc center set · click the start point.",
                     _ => unreachable!(),
                     }
                 },
@@ -2182,6 +2206,13 @@ impl CadApp {
             );
             return;
         }
+        if draft.kind == PrimitiveKind::ArcCurve && draft.points_mm.len() >= 3 {
+            self.set_status(
+                "Remove the invalid arc endpoint with Ctrl+Z before trying again.",
+                true,
+            );
+            return;
+        }
         if draft.drawing_mode == CurveDrawingMode::Rectangle
             && draft.points_mm.len() >= 2
             && !draft.can_finish()
@@ -2206,6 +2237,7 @@ impl CadApp {
                     PrimitiveKind::LineCurve
                         | PrimitiveKind::CircleCurve
                         | PrimitiveKind::EllipseCurve
+                        | PrimitiveKind::ArcCurve
                 ))
         {
             self.finish_curve_draft();
@@ -2222,6 +2254,16 @@ impl CadApp {
         } else if kind == PrimitiveKind::EllipseCurve && point_count == 3 {
             self.set_status(
                 "The ellipse minor axis needs a non-zero distance from the major axis · Ctrl+Z to retry.",
+                true,
+            );
+        } else if kind == PrimitiveKind::ArcCurve && point_count == 2 {
+            self.set_status(
+                "Arc start set · click the counter-clockwise endpoint.",
+                false,
+            );
+        } else if kind == PrimitiveKind::ArcCurve && point_count == 3 {
+            self.set_status(
+                "Arc endpoint must differ from its start angle · Ctrl+Z to retry.",
                 true,
             );
         } else {
@@ -2262,8 +2304,14 @@ impl CadApp {
                 );
                 return;
             }
+            if draft.kind == PrimitiveKind::ArcCurve && draft.points_mm.len() >= 3 {
+                self.set_status("Arc endpoint must differ from its start angle.", true);
+                return;
+            }
             let minimum = match draft.kind {
-                PrimitiveKind::PolylineCurve | PrimitiveKind::EllipseCurve => 3,
+                PrimitiveKind::PolylineCurve
+                | PrimitiveKind::EllipseCurve
+                | PrimitiveKind::ArcCurve => 3,
                 _ => 2,
             };
             self.set_status(
@@ -5011,11 +5059,17 @@ impl CadApp {
                             Some(PrimitiveKind::EllipseCurve) => {
                                 "Ellipse · click center, major end, and minor-axis distance"
                             }
+                            Some(PrimitiveKind::ArcCurve) => {
+                                "Arc · click center, start, then counter-clockwise end"
+                            }
                             None if self.kind == PrimitiveKind::CircleCurve => {
                                 "Circle · click center, then circumference"
                             }
                             None if self.kind == PrimitiveKind::EllipseCurve => {
                                 "Ellipse · click center, major end, and minor-axis distance"
+                            }
+                            None if self.kind == PrimitiveKind::ArcCurve => {
+                                "Arc · click center, start, then counter-clockwise end"
                             }
                             None if self.curve_drawing_mode == CurveDrawingMode::Rectangle => {
                                 "Rectangle · click two opposite corners"
@@ -5588,6 +5642,7 @@ impl CadApp {
                     | PrimitiveKind::PolylineCurve
                     | PrimitiveKind::CircleCurve
                     | PrimitiveKind::EllipseCurve
+                    | PrimitiveKind::ArcCurve
             )
         {
             if let Some(position_mm) = hover_position.map(|point| point.position_mm) {
@@ -5737,6 +5792,14 @@ impl CadApp {
         match verb.as_str() {
             "rectangle" if arguments.is_empty() => {
                 self.select_rectangle_tool();
+                return;
+            }
+            "arc" if arguments.is_empty() => {
+                self.select_tool_kind(PrimitiveKind::ArcCurve);
+                self.set_status(
+                    "Arc tool · click center, start, then counter-clockwise end.",
+                    false,
+                );
                 return;
             }
             "undo" if arguments.is_empty() => {
@@ -6988,6 +7051,14 @@ fn curve_model_from_draft(draft: &CurveDraft) -> Result<PrimitiveModel, Box<dyn 
             PrimitiveModel::new(draft.kind, [radius_x, radius_y, 0.0])?
                 .with_transform(transform_for_basis(right, up))
         }
+        PrimitiveKind::ArcCurve => {
+            let (radius, arc) = draft
+                .arc_geometry()
+                .ok_or("arc needs a valid radius and sweep")?;
+            PrimitiveModel::new(draft.kind, [radius, 0.0, 0.0])?
+                .with_transform(plane_transform)?
+                .with_arc(Some(arc))
+        }
         PrimitiveKind::LineCurve
         | PrimitiveKind::OpenPolylineCurve
         | PrimitiveKind::PolylineCurve => {
@@ -7576,17 +7647,28 @@ fn draw_curve_draft(
             }
         }
     }
-    for (index, point) in projected.iter().enumerate() {
+    let marker_points = if matches!(
+        draft.kind,
+        PrimitiveKind::CircleCurve | PrimitiveKind::EllipseCurve | PrimitiveKind::ArcCurve
+    ) {
+        curve_draft_points_with_hover(draft, hover_position)
+    } else {
+        points.clone()
+    };
+    for (index, world_point) in marker_points.iter().enumerate() {
+        let point = camera
+            .project(world_point.map(|value| value as f32))
+            .position;
         let color = if index == 0 {
             Color32::from_rgb(255, 194, 94)
         } else {
             Color32::from_rgb(100, 206, 235)
         };
-        painter.circle_filled(*point, if index == 0 { 4.0 } else { 3.0 }, color);
+        painter.circle_filled(point, if index == 0 { 4.0 } else { 3.0 }, color);
     }
 }
 
-fn curve_draft_preview_points(
+fn curve_draft_points_with_hover(
     draft: &CurveDraft,
     hover_position: Option<SnappedPoint>,
 ) -> Vec<[f64; 3]> {
@@ -7604,6 +7686,14 @@ fn curve_draft_preview_points(
             points.push(target);
         }
     }
+    points
+}
+
+fn curve_draft_preview_points(
+    draft: &CurveDraft,
+    hover_position: Option<SnappedPoint>,
+) -> Vec<[f64; 3]> {
+    let points = curve_draft_points_with_hover(draft, hover_position);
     if draft.drawing_mode == CurveDrawingMode::Rectangle && points.len() >= 2 {
         let preview_draft = CurveDraft {
             points_mm: points.clone(),
@@ -7658,6 +7748,28 @@ fn curve_draft_preview_points(
                             radius_x * angle.cos() * axis_u[1] + radius_y * angle.sin() * axis_v[1];
                         std::array::from_fn(|axis| {
                             center[axis] + u * draft.plane_right[axis] + v * draft.plane_up[axis]
+                        })
+                    })
+                    .collect();
+            }
+        }
+        PrimitiveKind::ArcCurve if points.len() >= 3 => {
+            let preview_draft = CurveDraft {
+                points_mm: points.clone(),
+                ..draft.clone()
+            };
+            if let Some((radius, arc)) = preview_draft.arc_geometry() {
+                let center = points[0];
+                let start = arc.start_angle_deg.to_radians();
+                let sweep = arc.sweep_angle_deg.to_radians();
+                let segments = ((arc.sweep_angle_deg / 4.0).ceil() as usize).clamp(2, 90);
+                return (0..=segments)
+                    .map(|index| {
+                        let angle = start + sweep * index as f64 / segments as f64;
+                        std::array::from_fn(|axis| {
+                            center[axis]
+                                + radius * angle.cos() * draft.plane_right[axis]
+                                + radius * angle.sin() * draft.plane_up[axis]
                         })
                     })
                     .collect();
@@ -7915,6 +8027,8 @@ fn draw_scene_preview(
                             "Ellipse major axis"
                         }
                         PrimitiveKind::EllipseCurve => "Ellipse minor axis",
+                        PrimitiveKind::ArcCurve if draft.points_mm.len() == 1 => "Arc start",
+                        PrimitiveKind::ArcCurve => "Arc endpoint",
                         _ => active_kind.display_name(),
                     }
                 } else {
@@ -7928,6 +8042,39 @@ fn draw_scene_preview(
         );
     }
     let instruction = match mode {
+        InteractionMode::Place
+            if curve_draft.is_none() && active_kind == PrimitiveKind::LineCurve =>
+        {
+            "Line · click start, then endpoint · Ctrl+Z removes a point".to_owned()
+        }
+        InteractionMode::Place
+            if curve_draft.is_none() && active_kind == PrimitiveKind::OpenPolylineCurve =>
+        {
+            "Open polyline · click vertices · Enter or Finish curve to complete".to_owned()
+        }
+        InteractionMode::Place
+            if curve_draft.is_none()
+                && active_kind == PrimitiveKind::PolylineCurve
+                && curve_drawing_mode == CurveDrawingMode::Points =>
+        {
+            "Closed polyline · click 3+ profile points · Enter or Finish curve to complete"
+                .to_owned()
+        }
+        InteractionMode::Place
+            if curve_draft.is_none() && active_kind == PrimitiveKind::CircleCurve =>
+        {
+            "Circle · click center and circumference · F3/F9 snapping applies".to_owned()
+        }
+        InteractionMode::Place
+            if curve_draft.is_none() && active_kind == PrimitiveKind::EllipseCurve =>
+        {
+            "Ellipse · click center, major end, and minor-axis distance".to_owned()
+        }
+        InteractionMode::Place
+            if curve_draft.is_none() && active_kind == PrimitiveKind::ArcCurve =>
+        {
+            "Arc · click center, start, and counter-clockwise endpoint".to_owned()
+        }
         InteractionMode::Place
             if active_kind == PrimitiveKind::PolylineCurve
                 && curve_drawing_mode == CurveDrawingMode::Rectangle =>
@@ -7950,6 +8097,10 @@ fn draw_scene_preview(
             }
             Some(PrimitiveKind::EllipseCurve) => {
                 "Ellipse · click center, major end, and minor-axis distance".to_owned()
+            }
+            Some(PrimitiveKind::ArcCurve) => {
+                "Arc · click center, start, and counter-clockwise endpoint · Ctrl+Z removes a point"
+                    .to_owned()
             }
             _ => format!(
                 "Place {} · click to add · Esc to select · right-drag to orbit",
@@ -11313,6 +11464,26 @@ mod preview_tests {
             assert!((ellipse_values[1] - 2.0).abs() < 1e-5);
             let ellipse_shape = ellipse_model.create_shape(&kernel).unwrap();
             assert!(ellipse_shape.is_valid().unwrap());
+
+            let arc = CurveDraft {
+                kind: PrimitiveKind::ArcCurve,
+                drawing_mode: CurveDrawingMode::Points,
+                view_index: 0,
+                plane_right,
+                plane_up,
+                points_mm: vec![
+                    start,
+                    camera.construction_plane_point([7.0, -3.0]).map(f64::from),
+                    camera.construction_plane_point([2.0, 2.0]).map(f64::from),
+                ],
+            };
+            assert!(arc.can_finish());
+            let arc_model = curve_model_from_draft(&arc).unwrap();
+            assert!((arc_model.values()[0] - 5.0).abs() < 1e-5);
+            assert!((arc_model.arc.unwrap().sweep_angle_deg - 90.0).abs() < 1e-5);
+            let arc_shape = arc_model.create_shape(&kernel).unwrap();
+            assert!(arc_shape.is_valid().unwrap());
+            assert!((arc_shape.length_mm().unwrap() - 2.5 * std::f64::consts::PI).abs() < 1e-3);
         }
     }
 
@@ -11538,6 +11709,82 @@ mod preview_tests {
                 [1.0, 2.0, 3.0],
             ]
         );
+    }
+
+    #[test]
+    fn arc_command_draws_and_saves_a_counter_clockwise_curve() {
+        let camera = scene_camera(
+            egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0)),
+            &[],
+            ViewportCameraState::for_preset(ViewPreset::Top),
+        );
+        let mut app = CadApp::new();
+        app.add_scene_model(PrimitiveModel::new(PrimitiveKind::Box, [2.0, 2.0, 2.0]).unwrap())
+            .unwrap();
+        app.run_editor_command("Arc");
+        assert_eq!(app.kind, PrimitiveKind::ArcCurve);
+        app.handle_tool_viewport_click([10.0, 20.0, 0.0], camera, 0);
+        app.handle_tool_viewport_click([15.0, 20.0, 0.0], camera, 0);
+        assert_eq!(app.scene_objects.len(), 1);
+        assert_eq!(app.curve_draft.as_ref().unwrap().points_mm.len(), 2);
+        assert_eq!(
+            curve_draft_points_with_hover(
+                app.curve_draft.as_ref().unwrap(),
+                Some(SnappedPoint {
+                    position_mm: [10.0, 25.0, 0.0],
+                    kind: SnapKind::Grid,
+                }),
+            )
+            .len(),
+            3
+        );
+        let live_preview = curve_draft_preview_points(
+            app.curve_draft.as_ref().unwrap(),
+            Some(SnappedPoint {
+                position_mm: [10.0, 25.0, 0.0],
+                kind: SnapKind::Grid,
+            }),
+        );
+        assert!(live_preview.len() >= 20);
+        assert!((live_preview[0][0] - 15.0).abs() < 1e-8);
+        assert!((live_preview.last().unwrap()[1] - 25.0).abs() < 1e-8);
+
+        app.handle_tool_viewport_click([10.0, 25.0, 0.0], camera, 0);
+        assert_eq!(app.scene_objects.len(), 2);
+        assert!(app.curve_draft.is_none());
+        let arc = app.scene_objects[1].data.model;
+        assert_eq!(arc.kind, PrimitiveKind::ArcCurve);
+        assert_eq!(arc.values(), [5.0, 0.0, 0.0]);
+        assert!((arc.arc.unwrap().start_angle_deg).abs() < 1e-8);
+        assert!((arc.arc.unwrap().sweep_angle_deg - 90.0).abs() < 1e-8);
+        assert_eq!(arc.transform.translation_mm, [10.0, 20.0, 0.0]);
+
+        let document = SceneDocument {
+            next_layer_id: DEFAULT_SCENE_LAYER_ID + 1,
+            active_layer_id: DEFAULT_SCENE_LAYER_ID,
+            layers: vec![SceneLayerData::default_layer()],
+            next_object_id: app.next_object_id,
+            next_group_id: app.next_group_id,
+            objects: app.scene_objects.iter().map(|item| item.data).collect(),
+        };
+        assert_eq!(
+            SceneDocument::parse(&document.serialize().unwrap()).unwrap(),
+            document
+        );
+    }
+
+    #[test]
+    fn arc_draft_rejects_a_full_circle_as_an_open_arc() {
+        let draft = CurveDraft {
+            kind: PrimitiveKind::ArcCurve,
+            drawing_mode: CurveDrawingMode::Points,
+            view_index: 0,
+            plane_right: [1.0, 0.0, 0.0],
+            plane_up: [0.0, 1.0, 0.0],
+            points_mm: vec![[0.0, 0.0, 0.0], [5.0, 0.0, 0.0], [10.0, 0.0, 0.0]],
+        };
+        assert!(!draft.can_finish());
+        assert!(curve_model_from_draft(&draft).is_err());
     }
 
     #[test]
