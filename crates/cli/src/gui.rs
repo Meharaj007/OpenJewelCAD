@@ -821,6 +821,36 @@ impl CadApp {
         );
     }
 
+    fn select_objects_on_layer(&mut self, layer_id: u64) {
+        let Some(layer) = self.scene_layers.iter().find(|layer| layer.id == layer_id) else {
+            return;
+        };
+        let layer_name = layer.name.clone();
+        let selected: BTreeSet<_> = self
+            .scene_objects
+            .iter()
+            .filter(|item| {
+                item.data.layer_id == layer_id && item.layer_visible && !item.layer_locked
+            })
+            .map(|item| item.data.id)
+            .collect();
+        if selected.is_empty() {
+            self.set_status(format!("No selectable objects on {layer_name}."), false);
+            return;
+        }
+        self.selected_object_ids = selected;
+        if let Some(id) = self.selected_object_ids.iter().next().copied() {
+            self.load_scene_item_properties(id);
+        }
+        self.set_status(
+            format!(
+                "Selected {} object(s) on {layer_name}.",
+                self.selected_object_ids.len()
+            ),
+            false,
+        );
+    }
+
     fn record_scene_edit(&mut self, edit: SceneEdit) {
         self.undo_stack.push(SceneHistoryEdit::Objects(edit));
         if self.undo_stack.len() > MAX_SCENE_HISTORY_STEPS {
@@ -2801,6 +2831,7 @@ impl CadApp {
         let mut requested_layer_locks = Vec::new();
         let mut requested_layer_rename = None;
         let mut requested_layer_delete = None;
+        let mut requested_layer_selection = None;
         let mut layer_name_drafts = self.layer_name_drafts.clone();
         let mut assign_selection_requested = false;
         egui::Frame::new()
@@ -2844,6 +2875,21 @@ impl CadApp {
                             );
                             if name_response.lost_focus() && *name_draft != layer.name {
                                 requested_layer_rename = Some((layer.id, name_draft.clone()));
+                            }
+                            let has_selectable_objects = self.scene_objects.iter().any(|item| {
+                                item.data.layer_id == layer.id
+                                    && item.layer_visible
+                                    && !item.layer_locked
+                            });
+                            if ui
+                                .add_enabled(
+                                    has_selectable_objects,
+                                    egui::Button::new("All").small(),
+                                )
+                                .on_hover_text("Select all visible, unlocked objects on this layer")
+                                .clicked()
+                            {
+                                requested_layer_selection = Some(layer.id);
                             }
                             let layer_is_empty = !self
                                 .scene_objects
@@ -3863,6 +3909,9 @@ impl CadApp {
                 }
                 if assign_selection_requested {
                     self.assign_selection_to_active_layer();
+                }
+                if let Some(layer_id) = requested_layer_selection {
+                    self.select_objects_on_layer(layer_id);
                 }
                 if let Some(id) = requested_delete {
                     self.delete_scene_object(id);
@@ -9289,6 +9338,49 @@ mod preview_tests {
         assert_eq!(app.scene_objects[0].data.layer_id, DEFAULT_SCENE_LAYER_ID);
         app.redo_scene_edit();
         assert_eq!(app.scene_objects[0].data.layer_id, 2);
+    }
+
+    #[test]
+    fn select_by_layer_replaces_selection_with_visible_unlocked_objects() {
+        let model = PrimitiveModel::new(PrimitiveKind::Box, [10.0, 8.0, 6.0]).unwrap();
+        let mut app = CadApp::new();
+        app.scene_layers.extend([
+            SceneLayerData {
+                id: 2,
+                name: "Metal".into(),
+                color_rgb: [88, 172, 222],
+                visible: true,
+                locked: false,
+            },
+            SceneLayerData {
+                id: 3,
+                name: "Hidden".into(),
+                color_rgb: [191, 132, 219],
+                visible: false,
+                locked: false,
+            },
+            SceneLayerData {
+                id: 4,
+                name: "Locked".into(),
+                color_rgb: [101, 196, 148],
+                visible: true,
+                locked: true,
+            },
+        ]);
+        app.scene_objects = vec![
+            scene_item_from_model(SceneObjectData::in_layer(1, model, 2)),
+            scene_item_from_model(SceneObjectData::in_layer(2, model, 2)),
+            scene_item_from_model(SceneObjectData::in_layer(3, model, 3)),
+            scene_item_from_model(SceneObjectData::in_layer(4, model, 4)),
+        ];
+        app.sync_scene_layer_state();
+        app.selected_object_ids = BTreeSet::from([3]);
+        app.selected_object_id = Some(3);
+
+        app.select_objects_on_layer(2);
+
+        assert_eq!(app.selected_object_ids, BTreeSet::from([1, 2]));
+        assert_eq!(app.selected_object_id, Some(1));
     }
 
     #[test]
