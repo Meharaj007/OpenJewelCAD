@@ -154,6 +154,9 @@ enum SceneEdit {
         index: usize,
         object: SceneObjectData,
     },
+    AddMany {
+        objects: Vec<SceneObjectData>,
+    },
     Delete {
         index: usize,
         object: SceneObjectData,
@@ -178,6 +181,17 @@ impl SceneEdit {
                     insert_scene_object(scene_objects, *index, *object);
                 } else {
                     remove_scene_object(scene_objects, object.id);
+                }
+            }
+            Self::AddMany { objects } => {
+                if forward {
+                    for object in objects {
+                        insert_scene_object(scene_objects, scene_objects.len(), *object);
+                    }
+                } else {
+                    for object in objects.iter().rev() {
+                        remove_scene_object(scene_objects, object.id);
+                    }
                 }
             }
             Self::Delete { index, object } => {
@@ -231,6 +245,36 @@ fn remove_scene_object(scene_objects: &mut Vec<SceneItem>, id: u64) {
     if let Some(index) = scene_objects.iter().position(|item| item.data.id == id) {
         scene_objects.remove(index);
     }
+}
+
+fn duplicate_scene_object_data(
+    source_objects: &[SceneObjectData],
+    next_object_id: u64,
+    delta_mm: [f64; 3],
+) -> Result<(Vec<SceneObjectData>, u64), Box<dyn Error>> {
+    if delta_mm.iter().any(|delta| !delta.is_finite()) {
+        return Err("copy offset values must be finite".into());
+    }
+    let mut allocator = SceneDocument {
+        next_object_id,
+        objects: Vec::new(),
+    };
+    let mut copies = Vec::with_capacity(source_objects.len());
+    for source in source_objects {
+        let mut transform = source.model.transform;
+        for axis in 0..3 {
+            let sign = if transform.mirror_axes[axis] {
+                -1.0
+            } else {
+                1.0
+            };
+            transform.translation_mm[axis] += delta_mm[axis] * sign;
+        }
+        let model = source.model.with_transform(transform)?;
+        let id = allocator.add_model(model)?;
+        copies.push(SceneObjectData { id, model });
+    }
+    Ok((copies, allocator.next_object_id))
 }
 
 struct CadApp {
@@ -1093,6 +1137,71 @@ impl CadApp {
         self.set_status(format!("Deleted object {id}"), false);
     }
 
+    fn duplicate_selected_scene_objects(&mut self, delta_mm: [f64; 3]) {
+        let selected: Vec<_> = self
+            .scene_objects
+            .iter()
+            .filter(|item| self.selected_object_ids.contains(&item.data.id))
+            .map(|item| item.data)
+            .collect();
+        if selected.is_empty() {
+            self.set_status("Select one or more objects before copying.", true);
+            return;
+        }
+        if self.scene_objects.len().saturating_add(selected.len()) > super::MAX_SCENE_OBJECTS {
+            self.set_status(
+                format!(
+                    "Copy would exceed the project limit of {} objects.",
+                    super::MAX_SCENE_OBJECTS
+                ),
+                true,
+            );
+            return;
+        }
+        let (copies, next_object_id) =
+            match duplicate_scene_object_data(&selected, self.next_object_id, delta_mm) {
+                Ok(result) => result,
+                Err(error) => {
+                    self.set_status(format!("Could not copy selection: {error}"), true);
+                    return;
+                }
+            };
+        if copies.is_empty() {
+            return;
+        }
+
+        let count = copies.len();
+        self.record_scene_edit(SceneEdit::AddMany {
+            objects: copies.clone(),
+        });
+        self.scene_objects
+            .extend(copies.iter().copied().map(scene_item_from_model));
+        self.next_object_id = next_object_id;
+        self.selected_object_ids = copies.iter().map(|object| object.id).collect();
+        if let Some(first_id) = copies.first().map(|object| object.id) {
+            self.load_scene_item_properties(first_id);
+        }
+        self.set_status(
+            format!(
+                "Copied {count} object(s) by {:.3}, {:.3}, {:.3} mm.",
+                delta_mm[0], delta_mm[1], delta_mm[2]
+            ),
+            false,
+        );
+    }
+
+    fn default_copy_delta_mm(&self) -> [f64; 3] {
+        [
+            if self.grid_snap_enabled {
+                self.grid_snap_spacing_mm.max(1.0)
+            } else {
+                1.0
+            },
+            0.0,
+            0.0,
+        ]
+    }
+
     fn move_selected_scene_objects(&mut self, delta_mm: [f64; 3]) {
         translate_scene_items(&mut self.scene_objects, &self.selected_object_ids, delta_mm);
         if let Some(id) = self.selected_object_id {
@@ -1413,6 +1522,13 @@ impl eframe::App for CadApp {
         if self.page == AppPage::Editor
             && !self.new_project_confirm_open
             && !self.command_palette_open
+            && ui.input(|input| input.modifiers.command && input.key_pressed(egui::Key::D))
+        {
+            self.duplicate_selected_scene_objects(self.default_copy_delta_mm());
+        }
+        if self.page == AppPage::Editor
+            && !self.new_project_confirm_open
+            && !self.command_palette_open
             && ui.input(|input| input.key_pressed(egui::Key::Escape))
         {
             if self.selection_drag.take().is_some() {
@@ -1662,6 +1778,18 @@ impl CadApp {
                         });
                         if ui.button("Regenerate").clicked() {
                             self.regenerate();
+                        }
+                        if ui
+                            .add_enabled(
+                                !self.selected_object_ids.is_empty(),
+                                egui::Button::new("Duplicate"),
+                            )
+                            .on_hover_text(
+                                "Copy selected objects along X · Ctrl+D uses 1 mm or the active grid step, whichever is larger",
+                            )
+                            .clicked()
+                        {
+                            self.duplicate_selected_scene_objects(self.default_copy_delta_mm());
                         }
                         if ui.button("Find tool  Ctrl+K").clicked() {
                             self.command_palette_open = true;
@@ -3716,6 +3844,25 @@ impl CadApp {
                 );
                 return;
             }
+            "copy" if arguments.is_empty() => {
+                self.duplicate_selected_scene_objects(self.default_copy_delta_mm());
+                return;
+            }
+            "copy" if arguments.len() == 3 => {
+                let parsed: Result<Vec<f64>, _> =
+                    arguments.iter().map(|value| value.parse()).collect();
+                match parsed {
+                    Ok(values) if values.iter().all(|value| value.is_finite()) => {
+                        self.duplicate_selected_scene_objects([values[0], values[1], values[2]]);
+                    }
+                    _ => self.set_status("Copy needs three finite offsets in millimetres.", true),
+                }
+                return;
+            }
+            "copy" => {
+                self.set_status("Use Copy dx dy dz, or Copy for the default offset.", true);
+                return;
+            }
             "move" if arguments.len() == 3 => {
                 if self.selected_object_ids.is_empty() {
                     self.set_status("Select an object before using Move dx dy dz.", true);
@@ -3856,7 +4003,7 @@ impl CadApp {
                     return;
                 }
                 self.set_status(
-                    "Unknown command. Try a tool name, Select, Move, Rotate, Scale, Undo, Redo, Top, Fit, or Save.",
+                    "Unknown command. Try a tool name, Select, Copy, Move, Rotate, Scale, Undo, Redo, Top, Fit, or Save.",
                     true,
                 );
                 return;
@@ -7742,6 +7889,81 @@ mod preview_tests {
         group_transform.apply(&mut items, false);
         assert_eq!(items[0].data.model.transform.rotation_deg, [0.0; 3]);
         assert_eq!(items[1].data.model.transform.uniform_scale, 1.0);
+    }
+
+    #[test]
+    fn copy_duplicates_a_group_as_one_undoable_persistent_scene_edit() {
+        let mirrored = PrimitiveModel::new(PrimitiveKind::Box, [8.0, 6.0, 2.0])
+            .unwrap()
+            .with_transform(TransformParams {
+                translation_mm: [1.0, 2.0, 3.0],
+                mirror_axes: [true, false, false],
+                ..TransformParams::IDENTITY
+            })
+            .unwrap();
+        let sphere = PrimitiveModel::new(PrimitiveKind::Sphere, [3.0, 0.0, 0.0])
+            .unwrap()
+            .with_transform(TransformParams {
+                translation_mm: [10.0, 0.0, 0.0],
+                ..TransformParams::IDENTITY
+            })
+            .unwrap();
+        let mut app = CadApp::new();
+        app.scene_objects = vec![
+            scene_item_from_model(SceneObjectData {
+                id: 1,
+                model: mirrored,
+            }),
+            scene_item_from_model(SceneObjectData {
+                id: 2,
+                model: sphere,
+            }),
+        ];
+        app.next_object_id = 3;
+        app.selected_object_id = Some(1);
+        app.selected_object_ids = BTreeSet::from([1, 2]);
+
+        app.run_editor_command("Copy 2 -1 0.5");
+        assert_eq!(app.scene_objects.len(), 4);
+        assert_eq!(app.undo_stack.len(), 1);
+        assert_eq!(app.selected_object_ids, BTreeSet::from([3, 4]));
+        assert_eq!(app.scene_objects[2].data.id, 3);
+        assert_eq!(app.scene_objects[2].data.model.kind, mirrored.kind);
+        assert_eq!(app.scene_objects[2].data.model.values(), mirrored.values());
+        assert_eq!(
+            app.scene_objects[2].data.model.transform.translation_mm,
+            [-1.0, 1.0, 3.5]
+        );
+        assert_eq!(
+            app.scene_objects[3].data.model.transform.translation_mm,
+            [12.0, -1.0, 0.5]
+        );
+
+        app.undo_scene_edit();
+        assert_eq!(
+            app.scene_objects
+                .iter()
+                .map(|item| item.data.id)
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
+        app.redo_scene_edit();
+        assert_eq!(
+            app.scene_objects
+                .iter()
+                .map(|item| item.data.id)
+                .collect::<Vec<_>>(),
+            [1, 2, 3, 4]
+        );
+
+        let document = SceneDocument {
+            next_object_id: app.next_object_id,
+            objects: app.scene_objects.iter().map(|item| item.data).collect(),
+        };
+        assert_eq!(
+            SceneDocument::parse(&document.serialize().unwrap()).unwrap(),
+            document
+        );
     }
 
     #[test]

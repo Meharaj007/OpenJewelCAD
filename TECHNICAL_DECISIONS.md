@@ -320,3 +320,11 @@ Record accepted decisions here. Proposed items remain open until reviewed; do no
 - **Reason:** Designers need predictable placement alignment while moving existing parts, without breaking the gumball's axis or plane constraint.
 - **Trade-off:** Rotation and scale snapping, midpoint/center snaps, and solid topology snaps remain future work.
 - **Validation:** UI geometry tests cover constrained grid rounding, snapping to an unselected curve vertex, and view-plane preservation; all CLI tests and the Windows Release build are run.
+
+## TD-041 — Copy selected scene objects
+
+- **Status:** Implemented for single and group copies with typed offsets
+- **Decision:** Add `Copy dx dy dz`, a Duplicate button, and Ctrl+D. Copies retain each source feature's parameters and transforms, receive new stable IDs, and are offset in visible world coordinates, including mirrored models. A group copy is appended and stored as one undoable scene edit; the new copies become the active selection and persist in the normal scene save format.
+- **Reason:** Designers need to repeat and arrange stones, prongs, and related parts while keeping each copy independently editable.
+- **Trade-off:** Ctrl+D uses a 1 mm world-X offset, or the active grid spacing if larger; users can enter a precise vector with `Copy dx dy dz`. Copy does not provide Rhino's interactive base-point/target-point mode yet.
+- **Validation:** CLI UI tests cover mirrored world offsets, group selection, one-step undo/redo, stable IDs, and scene serialization round-trip; all CLI tests and the Windows Release build are run.
