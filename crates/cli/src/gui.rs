@@ -7,7 +7,7 @@ use super::{
 use eframe::egui::{self, Color32, Pos2, Sense, Shape, Stroke, Vec2};
 use openjewelcad_cad_ffi::TriangleMesh;
 use rfd::FileDialog;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fs;
 use std::io;
@@ -227,6 +227,16 @@ enum SceneEdit {
     },
 }
 
+#[derive(Clone)]
+enum SceneHistoryEdit {
+    Objects(SceneEdit),
+    DeleteLayer {
+        index: usize,
+        layer: SceneLayerData,
+        was_active: bool,
+    },
+}
+
 impl SceneEdit {
     fn apply(&self, scene_objects: &mut Vec<SceneItem>, forward: bool) {
         match self {
@@ -352,6 +362,7 @@ struct CadApp {
     copy_session: Option<CopySession>,
     curve_draft: Option<CurveDraft>,
     scene_layers: Vec<SceneLayerData>,
+    layer_name_drafts: BTreeMap<u64, String>,
     next_scene_layer_id: u64,
     active_layer_id: u64,
     dragging_object_id: Option<u64>,
@@ -359,8 +370,8 @@ struct CadApp {
     gumball_mode: GumballMode,
     gumball_transform_drag: Option<GumballTransformDrag>,
     pending_drag_start: Option<Vec<(u64, [f64; 3])>>,
-    undo_stack: Vec<SceneEdit>,
-    redo_stack: Vec<SceneEdit>,
+    undo_stack: Vec<SceneHistoryEdit>,
+    redo_stack: Vec<SceneHistoryEdit>,
     selection_drag: Option<SelectionDrag>,
     kind: PrimitiveKind,
     parameters_mm: [f64; 3],
@@ -443,6 +454,7 @@ impl CadApp {
             scene_objects: Vec::new(),
             next_object_id: 1,
             scene_layers: vec![SceneLayerData::default_layer()],
+            layer_name_drafts: BTreeMap::new(),
             next_scene_layer_id: DEFAULT_SCENE_LAYER_ID + 1,
             active_layer_id: DEFAULT_SCENE_LAYER_ID,
             selected_object_id: None,
@@ -520,6 +532,7 @@ impl CadApp {
         self.scene_objects.clear();
         self.next_object_id = 1;
         self.scene_layers = vec![SceneLayerData::default_layer()];
+        self.layer_name_drafts.clear();
         self.next_scene_layer_id = DEFAULT_SCENE_LAYER_ID + 1;
         self.active_layer_id = DEFAULT_SCENE_LAYER_ID;
         self.copy_session = None;
@@ -629,6 +642,57 @@ impl CadApp {
             ),
             false,
         );
+    }
+
+    fn rename_scene_layer(&mut self, id: u64, name: String) {
+        let name = name.trim().to_owned();
+        if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
+            self.set_status("Layer names must contain 1–64 printable characters.", true);
+            return;
+        }
+        if self
+            .scene_layers
+            .iter()
+            .any(|layer| layer.id != id && layer.name.eq_ignore_ascii_case(&name))
+        {
+            self.set_status("A layer already uses that name.", true);
+            return;
+        }
+        if let Some(layer) = self.scene_layers.iter_mut().find(|layer| layer.id == id) {
+            layer.name = name;
+            self.layer_name_drafts.remove(&id);
+            self.set_status("Layer name updated.", false);
+        }
+    }
+
+    fn delete_empty_scene_layer(&mut self, id: u64) {
+        if id == DEFAULT_SCENE_LAYER_ID {
+            self.set_status("The Default layer cannot be deleted.", true);
+            return;
+        }
+        let Some(index) = self.scene_layers.iter().position(|layer| layer.id == id) else {
+            return;
+        };
+        if self
+            .scene_objects
+            .iter()
+            .any(|item| item.data.layer_id == id)
+        {
+            self.set_status(
+                "Move or delete this layer's objects before deleting the layer.",
+                true,
+            );
+            return;
+        }
+        let layer = self.scene_layers.remove(index);
+        let name = layer.name.clone();
+        let was_active = self.active_layer_id == id;
+        self.layer_name_drafts.remove(&id);
+        if was_active {
+            self.active_layer_id = DEFAULT_SCENE_LAYER_ID;
+        }
+        self.record_deleted_scene_layer(index, layer, was_active);
+        self.set_status(format!("Deleted empty layer {name}."), false);
     }
 
     fn toggle_scene_layer_visibility(&mut self, id: u64) {
@@ -758,11 +822,62 @@ impl CadApp {
     }
 
     fn record_scene_edit(&mut self, edit: SceneEdit) {
-        self.undo_stack.push(edit);
+        self.undo_stack.push(SceneHistoryEdit::Objects(edit));
         if self.undo_stack.len() > MAX_SCENE_HISTORY_STEPS {
             self.undo_stack.remove(0);
         }
         self.redo_stack.clear();
+    }
+
+    fn record_deleted_scene_layer(
+        &mut self,
+        index: usize,
+        layer: SceneLayerData,
+        was_active: bool,
+    ) {
+        self.undo_stack.push(SceneHistoryEdit::DeleteLayer {
+            index,
+            layer,
+            was_active,
+        });
+        if self.undo_stack.len() > MAX_SCENE_HISTORY_STEPS {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
+
+    fn apply_scene_history_edit(&mut self, edit: &SceneHistoryEdit, forward: bool) {
+        match edit {
+            SceneHistoryEdit::Objects(edit) => edit.apply(&mut self.scene_objects, forward),
+            SceneHistoryEdit::DeleteLayer {
+                index,
+                layer,
+                was_active,
+            } => {
+                if forward {
+                    if let Some(current_index) = self
+                        .scene_layers
+                        .iter()
+                        .position(|current| current.id == layer.id)
+                    {
+                        self.scene_layers.remove(current_index);
+                    }
+                    if self.active_layer_id == layer.id {
+                        self.active_layer_id = DEFAULT_SCENE_LAYER_ID;
+                    }
+                } else if !self
+                    .scene_layers
+                    .iter()
+                    .any(|current| current.id == layer.id)
+                {
+                    self.scene_layers
+                        .insert((*index).min(self.scene_layers.len()), layer.clone());
+                    if *was_active && self.active_layer_id == DEFAULT_SCENE_LAYER_ID {
+                        self.active_layer_id = layer.id;
+                    }
+                }
+            }
+        }
     }
 
     fn start_scene_drag(&mut self) {
@@ -855,11 +970,16 @@ impl CadApp {
             self.set_status("Nothing to undo.", false);
             return;
         };
-        edit.apply(&mut self.scene_objects, false);
+        let was_layer_edit = matches!(&edit, SceneHistoryEdit::DeleteLayer { .. });
+        self.apply_scene_history_edit(&edit, false);
         self.redo_stack.push(edit);
         self.refresh_editor_after_history();
         self.set_status(
-            format!("Undo · {} object(s) in the scene", self.scene_objects.len()),
+            if was_layer_edit {
+                "Undo · restored deleted layer."
+            } else {
+                "Undo · scene edit restored."
+            },
             false,
         );
     }
@@ -869,11 +989,16 @@ impl CadApp {
             self.set_status("Nothing to redo.", false);
             return;
         };
-        edit.apply(&mut self.scene_objects, true);
+        let was_layer_edit = matches!(&edit, SceneHistoryEdit::DeleteLayer { .. });
+        self.apply_scene_history_edit(&edit, true);
         self.undo_stack.push(edit);
         self.refresh_editor_after_history();
         self.set_status(
-            format!("Redo · {} object(s) in the scene", self.scene_objects.len()),
+            if was_layer_edit {
+                "Redo · deleted layer again."
+            } else {
+                "Redo · scene edit applied."
+            },
             false,
         );
     }
@@ -892,6 +1017,7 @@ impl CadApp {
         match load_scene(&path) {
             Ok(document) => {
                 self.scene_layers = document.layers;
+                self.layer_name_drafts.clear();
                 self.next_scene_layer_id = document.next_layer_id;
                 self.active_layer_id = document.active_layer_id;
                 self.scene_objects = document
@@ -954,6 +1080,7 @@ impl CadApp {
                 self.scene_objects.clear();
                 self.next_object_id = 1;
                 self.scene_layers = document.layers.clone();
+                self.layer_name_drafts.clear();
                 self.next_scene_layer_id = document.next_layer_id;
                 self.active_layer_id = document.active_layer_id;
                 self.clear_scene_history();
@@ -2672,6 +2799,9 @@ impl CadApp {
         let mut requested_active_layer = self.active_layer_id;
         let mut requested_layer_visibility = Vec::new();
         let mut requested_layer_locks = Vec::new();
+        let mut requested_layer_rename = None;
+        let mut requested_layer_delete = None;
+        let mut layer_name_drafts = self.layer_name_drafts.clone();
         let mut assign_selection_requested = false;
         egui::Frame::new()
             .fill(CARD)
@@ -2704,7 +2834,37 @@ impl CadApp {
                                 "●",
                             );
                             ui.radio_value(&mut requested_active_layer, layer.id, "");
-                            ui.label(&layer.name);
+                            let name_draft = layer_name_drafts
+                                .entry(layer.id)
+                                .or_insert_with(|| layer.name.clone());
+                            let name_response = ui.add(
+                                egui::TextEdit::singleline(name_draft)
+                                    .desired_width(100.0)
+                                    .hint_text("Layer name"),
+                            );
+                            if name_response.lost_focus() && *name_draft != layer.name {
+                                requested_layer_rename = Some((layer.id, name_draft.clone()));
+                            }
+                            let layer_is_empty = !self
+                                .scene_objects
+                                .iter()
+                                .any(|item| item.data.layer_id == layer.id);
+                            if ui
+                                .add_enabled(
+                                    layer.id != DEFAULT_SCENE_LAYER_ID && layer_is_empty,
+                                    egui::Button::new("×").small(),
+                                )
+                                .on_hover_text(if layer.id == DEFAULT_SCENE_LAYER_ID {
+                                    "The Default layer cannot be deleted"
+                                } else if layer_is_empty {
+                                    "Delete empty layer"
+                                } else {
+                                    "Move or delete this layer's objects first"
+                                })
+                                .clicked()
+                            {
+                                requested_layer_delete = Some(layer.id);
+                            }
                             if ui.small_button(if layer.visible { "◉" } else { "○" })
                                 .on_hover_text(if layer.visible { "Hide layer" } else { "Show layer" })
                                 .clicked()
@@ -2719,7 +2879,7 @@ impl CadApp {
                             }
                         });
                     }
-                    ui.label(egui::RichText::new("Select the radio button to make a layer active for new objects.").small().color(Color32::GRAY));
+                    ui.label(egui::RichText::new("Edit a name and press Enter or click away to save. Select a radio button to make that layer active for new objects.").small().color(Color32::GRAY));
                 });
                 ui.separator();
                 ui.heading(format!(
@@ -3676,8 +3836,15 @@ impl CadApp {
                     self.save_project_as();
                 }
                     });
+                self.layer_name_drafts = layer_name_drafts;
                 if create_layer_requested {
                     self.create_scene_layer();
+                }
+                if let Some((id, name)) = requested_layer_rename {
+                    self.rename_scene_layer(id, name);
+                }
+                if let Some(id) = requested_layer_delete {
+                    self.delete_empty_scene_layer(id);
                 }
                 for id in requested_layer_visibility {
                     self.toggle_scene_layer_visibility(id);
@@ -9122,6 +9289,92 @@ mod preview_tests {
         assert_eq!(app.scene_objects[0].data.layer_id, DEFAULT_SCENE_LAYER_ID);
         app.redo_scene_edit();
         assert_eq!(app.scene_objects[0].data.layer_id, 2);
+    }
+
+    #[test]
+    fn layer_names_can_be_edited_and_invalid_names_are_rejected() {
+        let mut app = CadApp::new();
+        app.scene_layers.push(SceneLayerData {
+            id: 2,
+            name: "Layer 02".into(),
+            color_rgb: [88, 172, 222],
+            visible: true,
+            locked: false,
+        });
+
+        app.rename_scene_layer(2, "  Gemstones  ".into());
+        assert_eq!(app.scene_layers[1].name, "Gemstones");
+        app.rename_scene_layer(2, "Default".into());
+        assert_eq!(app.scene_layers[1].name, "Gemstones");
+        app.rename_scene_layer(2, "   ".into());
+        assert_eq!(app.scene_layers[1].name, "Gemstones");
+        app.rename_scene_layer(2, format!("{}x", "a".repeat(64)));
+        assert_eq!(app.scene_layers[1].name, "Gemstones");
+    }
+
+    #[test]
+    fn only_empty_non_default_layers_can_be_deleted() {
+        let mut app = CadApp::new();
+        app.scene_layers.extend([
+            SceneLayerData {
+                id: 2,
+                name: "Empty".into(),
+                color_rgb: [88, 172, 222],
+                visible: true,
+                locked: false,
+            },
+            SceneLayerData {
+                id: 3,
+                name: "In use".into(),
+                color_rgb: [191, 132, 219],
+                visible: true,
+                locked: false,
+            },
+        ]);
+        let model = PrimitiveModel::new(PrimitiveKind::Box, [10.0, 8.0, 6.0]).unwrap();
+        app.scene_objects = vec![scene_item_from_model(SceneObjectData::in_layer(
+            1, model, 3,
+        ))];
+        app.active_layer_id = 2;
+
+        app.delete_empty_scene_layer(2);
+        assert!(app.scene_layers.iter().all(|layer| layer.id != 2));
+        assert_eq!(app.active_layer_id, DEFAULT_SCENE_LAYER_ID);
+        app.delete_empty_scene_layer(3);
+        app.delete_empty_scene_layer(DEFAULT_SCENE_LAYER_ID);
+        assert!(app.scene_layers.iter().any(|layer| layer.id == 3));
+        assert!(app
+            .scene_layers
+            .iter()
+            .any(|layer| layer.id == DEFAULT_SCENE_LAYER_ID));
+    }
+
+    #[test]
+    fn deleting_a_layer_preserves_earlier_object_undo_history() {
+        let mut app = CadApp::new();
+        app.scene_layers.push(SceneLayerData {
+            id: 2,
+            name: "Parts".into(),
+            color_rgb: [88, 172, 222],
+            visible: true,
+            locked: false,
+        });
+        app.active_layer_id = 2;
+        let model = PrimitiveModel::new(PrimitiveKind::Box, [10.0, 8.0, 6.0]).unwrap();
+        let id = app.add_scene_model(model).unwrap();
+        app.delete_scene_object(id);
+        app.delete_empty_scene_layer(2);
+        assert!(app.scene_layers.iter().all(|layer| layer.id != 2));
+
+        app.undo_scene_edit();
+        assert!(app.scene_layers.iter().any(|layer| layer.id == 2));
+        app.undo_scene_edit();
+        assert_eq!(app.scene_objects[0].data.layer_id, 2);
+
+        app.redo_scene_edit();
+        assert!(app.scene_objects.is_empty());
+        app.redo_scene_edit();
+        assert!(app.scene_layers.iter().all(|layer| layer.id != 2));
     }
 
     #[test]
