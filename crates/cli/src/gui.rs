@@ -5369,7 +5369,16 @@ impl CadApp {
         } else {
             None
         };
-        let copy_preview = self.copy_viewport_preview(hover_position);
+        let mut copy_preview = self.copy_viewport_preview(hover_position);
+        if self.interaction_mode == InteractionMode::Place && self.curve_draft.is_none() {
+            if let Some(position_mm) = hover_position.map(|point| point.position_mm) {
+                if let Ok(model) = self.current_model() {
+                    if let Ok(preview) = placement_preview_item(model, position_mm) {
+                        copy_preview.objects.push(preview);
+                    }
+                }
+            }
+        }
         let painter = ui.painter().with_clip_rect(rect);
         draw_scene_preview(
             &painter,
@@ -7766,6 +7775,26 @@ fn make_model_preview_mesh_mm(model: PrimitiveModel) -> PreviewMesh {
         }
     }
     mesh
+}
+
+fn placement_preview_item(
+    model: PrimitiveModel,
+    position_mm: [f64; 3],
+) -> Result<SceneItem, Box<dyn Error>> {
+    let mut transform = model.transform;
+    for (axis, value) in position_mm.into_iter().enumerate() {
+        transform.translation_mm[axis] += value;
+    }
+    let model = model.with_transform(transform)?;
+    let data = SceneObjectData::new(u64::MAX, model);
+    Ok(SceneItem {
+        data,
+        mesh: make_model_preview_mesh_mm(model),
+        analysis: None,
+        layer_visible: true,
+        layer_locked: false,
+        layer_color_rgb: SceneLayerData::default_layer().color_rgb,
+    })
 }
 
 fn scene_item_from_model(data: SceneObjectData) -> SceneItem {
@@ -10797,6 +10826,26 @@ mod preview_tests {
         app.finish_interactive_copy();
         assert_eq!(app.interaction_mode, InteractionMode::Select);
         assert_eq!(app.selected_object_ids, BTreeSet::from([1, 2]));
+    }
+
+    #[test]
+    fn placement_preview_follows_cursor_without_changing_tool_parameters() {
+        let model = PrimitiveModel::new(PrimitiveKind::Box, [10.0, 8.0, 6.0])
+            .unwrap()
+            .with_transform(TransformParams {
+                translation_mm: [2.0, -1.0, 3.0],
+                ..TransformParams::IDENTITY
+            })
+            .unwrap();
+
+        let preview = placement_preview_item(model, [10.0, 20.0, 30.0]).unwrap();
+
+        assert_eq!(model.transform.translation_mm, [2.0, -1.0, 3.0]);
+        assert_eq!(
+            preview.data.model.transform.translation_mm,
+            [12.0, 19.0, 33.0]
+        );
+        assert!(!preview.mesh.faces.is_empty());
     }
 
     #[test]
