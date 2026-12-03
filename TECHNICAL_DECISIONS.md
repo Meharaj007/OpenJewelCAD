@@ -336,3 +336,11 @@ Record accepted decisions here. Proposed items remain open until reviewed; do no
 - **Reason:** Basic curve creation should happen directly in the modeling view and feed existing profile, surface, and solid workflows without requiring users to enter every vertex in a side panel.
 - **Trade-off:** A draft stays bound to the viewport where its first point was set. Editing curves as a full constraint sketch, arbitrary 3D splines, and multi-curve topology operations remain future work.
 - **Validation:** CLI UI tests cover point collection, construction-plane mapping across Top/Front/Right/custom views, OCCT shape validity and lengths, undo/redo, and project serialization round-trip.
+
+## TD-043 — Persist Rhino-style scene layers
+
+- **Status:** Implemented for named layers, active-layer placement, assignment, visibility, locks, and display colors
+- **Decision:** Upgrade desktop scene files to version 24. Each stable-ID object references a layer; each layer stores a unique name, display color, visibility, and lock state. Persist the active layer. New viewport objects use the active visible, unlocked layer. Layer assignment is undoable; hidden objects leave the viewport and selection; locked objects cannot be placed, moved, transformed, regenerated, or deleted. Migrate version 22 objects to the Default layer and read version 23 layer data with Default active.
+- **Reason:** A multi-object CAD canvas needs scene organization and predictable object protection, and projects must reopen with the same working context.
+- **Trade-off:** Layer rename, deletion, nested layers, per-object materials, and saved undo history remain future work. CLI editing continues to operate on single-feature version 21 files.
+- **Validation:** Round-trip tests cover multiple layers, active-layer persistence, visibility, locks, object assignment, and version 22/23 migration. UI tests cover assignment undo/redo and visibility/lock behavior; Windows OCCT-backed CLI tests run when `OPENJEWELCAD_KERNEL_DLL` points at the built kernel.

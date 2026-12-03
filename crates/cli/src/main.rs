@@ -1918,19 +1918,64 @@ fn save_model(path: &Path, model: PrimitiveModel) -> Result<(), Box<dyn Error>> 
     Ok(())
 }
 
-const SCENE_PROJECT_VERSION: u32 = 22;
+const SCENE_PROJECT_VERSION: u32 = 24;
 const MAX_SCENE_OBJECTS: usize = 4096;
+const MAX_SCENE_LAYERS: usize = 128;
+const DEFAULT_SCENE_LAYER_ID: u64 = 1;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SceneLayerData {
+    id: u64,
+    name: String,
+    color_rgb: [u8; 3],
+    visible: bool,
+    locked: bool,
+}
+
+impl SceneLayerData {
+    fn default_layer() -> Self {
+        Self {
+            id: DEFAULT_SCENE_LAYER_ID,
+            name: "Default".into(),
+            color_rgb: [211, 155, 76],
+            visible: true,
+            locked: false,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct SceneObjectData {
     id: u64,
     model: PrimitiveModel,
+    layer_id: u64,
+}
+
+impl SceneObjectData {
+    fn new(id: u64, model: PrimitiveModel) -> Self {
+        Self {
+            id,
+            model,
+            layer_id: DEFAULT_SCENE_LAYER_ID,
+        }
+    }
+
+    fn in_layer(id: u64, model: PrimitiveModel, layer_id: u64) -> Self {
+        Self {
+            id,
+            model,
+            layer_id,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 struct SceneDocument {
     next_object_id: u64,
     objects: Vec<SceneObjectData>,
+    next_layer_id: u64,
+    active_layer_id: u64,
+    layers: Vec<SceneLayerData>,
 }
 
 impl SceneDocument {
@@ -1938,27 +1983,50 @@ impl SceneDocument {
         Self {
             next_object_id: 1,
             objects: Vec::new(),
+            next_layer_id: DEFAULT_SCENE_LAYER_ID + 1,
+            active_layer_id: DEFAULT_SCENE_LAYER_ID,
+            layers: vec![SceneLayerData::default_layer()],
         }
     }
 
     fn from_single(model: PrimitiveModel) -> Self {
         Self {
             next_object_id: 2,
-            objects: vec![SceneObjectData { id: 1, model }],
+            objects: vec![SceneObjectData::new(1, model)],
+            next_layer_id: DEFAULT_SCENE_LAYER_ID + 1,
+            active_layer_id: DEFAULT_SCENE_LAYER_ID,
+            layers: vec![SceneLayerData::default_layer()],
         }
     }
 
+    #[cfg(test)]
     fn add_model(&mut self, model: PrimitiveModel) -> Result<u64, Box<dyn Error>> {
+        self.add_model_to_layer(model, DEFAULT_SCENE_LAYER_ID)
+    }
+
+    #[cfg(test)]
+    fn add_model_to_layer(
+        &mut self,
+        model: PrimitiveModel,
+        layer_id: u64,
+    ) -> Result<u64, Box<dyn Error>> {
         if self.objects.len() >= MAX_SCENE_OBJECTS {
             return Err(
                 format!("a project can contain at most {MAX_SCENE_OBJECTS} objects").into(),
             );
         }
+        if !self.layers.iter().any(|layer| layer.id == layer_id) {
+            return Err("object refers to a missing scene layer".into());
+        }
         let id = self.next_object_id;
         let next_id = id
             .checked_add(1)
             .ok_or("scene object ID space is exhausted")?;
-        self.objects.push(SceneObjectData { id, model });
+        self.objects.push(SceneObjectData {
+            id,
+            model,
+            layer_id,
+        });
         self.next_object_id = next_id;
         Ok(id)
     }
@@ -1992,15 +2060,64 @@ impl SceneDocument {
         {
             return Err("next scene object ID must be greater than every saved object ID".into());
         }
+        if self.layers.is_empty() || self.layers.len() > MAX_SCENE_LAYERS {
+            return Err(
+                format!("a project must contain between 1 and {MAX_SCENE_LAYERS} layers").into(),
+            );
+        }
+        let mut layer_ids = std::collections::BTreeSet::new();
+        let mut layer_names = std::collections::BTreeSet::new();
+        for layer in &self.layers {
+            let normalized_name = layer.name.trim().to_lowercase();
+            if layer.id == 0
+                || !layer_ids.insert(layer.id)
+                || normalized_name.is_empty()
+                || layer.name.chars().count() > 64
+                || layer.name.chars().any(char::is_control)
+                || !layer_names.insert(normalized_name)
+            {
+                return Err("layer IDs and names must be unique, and names must be valid".into());
+            }
+        }
+        if !layer_ids.contains(&DEFAULT_SCENE_LAYER_ID)
+            || !layer_ids.contains(&self.active_layer_id)
+            || self.next_layer_id == 0
+            || self
+                .layers
+                .iter()
+                .any(|layer| layer.id >= self.next_layer_id)
+        {
+            return Err(
+                "the default layer must exist and next_layer_id must exceed every layer ID".into(),
+            );
+        }
+        if self
+            .objects
+            .iter()
+            .any(|object| !layer_ids.contains(&object.layer_id))
+        {
+            return Err("every scene object must refer to an existing layer".into());
+        }
 
         let mut contents = format!(
-            "OPENJEWELCAD_PROJECT={SCENE_PROJECT_VERSION}\nscene_object_count={}\nnext_object_id={}\n",
-            self.objects.len(), self.next_object_id
+            "OPENJEWELCAD_PROJECT={SCENE_PROJECT_VERSION}\nscene_object_count={}\nnext_object_id={}\nscene_layer_count={}\nnext_layer_id={}\nactive_layer_id={}\n",
+            self.objects.len(), self.next_object_id, self.layers.len(), self.next_layer_id, self.active_layer_id
         );
+        for (index, layer) in self.layers.iter().enumerate() {
+            contents.push_str(&format!(
+                "layer_{index}_id={}\nlayer_{index}_name_hex={}\nlayer_{index}_color_rgb={},{},{}\nlayer_{index}_visible={}\nlayer_{index}_locked={}\n",
+                layer.id,
+                hex_encode(layer.name.as_bytes()),
+                layer.color_rgb[0], layer.color_rgb[1], layer.color_rgb[2],
+                layer.visible,
+                layer.locked,
+            ));
+        }
         for (index, object) in self.objects.iter().enumerate() {
             contents.push_str(&format!(
-                "object_{index}_id={}\nobject_{index}_model_hex={}\n",
+                "object_{index}_id={}\nobject_{index}_layer_id={}\nobject_{index}_model_hex={}\n",
                 object.id,
+                object.layer_id,
                 hex_encode(object.model.serialize().as_bytes())
             ));
         }
@@ -2020,7 +2137,7 @@ impl SceneDocument {
             .ok_or("unsupported or missing project version")?
             .parse::<u32>()
             .map_err(|_| "invalid project version")?;
-        if version != SCENE_PROJECT_VERSION {
+        if !(22..=SCENE_PROJECT_VERSION).contains(&version) {
             return Err("unsupported or missing project version".into());
         }
         let count = fields
@@ -2036,6 +2153,109 @@ impl SceneDocument {
             .ok_or("project is missing next_object_id")?
             .parse::<u64>()
             .map_err(|_| "invalid next_object_id")?;
+        let (layers, next_layer_id, active_layer_id) = if version == 22 {
+            (
+                vec![SceneLayerData::default_layer()],
+                DEFAULT_SCENE_LAYER_ID + 1,
+                DEFAULT_SCENE_LAYER_ID,
+            )
+        } else {
+            let layer_count = fields
+                .remove("scene_layer_count")
+                .ok_or("project is missing scene_layer_count")?
+                .parse::<usize>()
+                .map_err(|_| "invalid scene_layer_count")?;
+            if layer_count == 0 || layer_count > MAX_SCENE_LAYERS {
+                return Err(
+                    format!("scene_layer_count must be between 1 and {MAX_SCENE_LAYERS}").into(),
+                );
+            }
+            let next_layer_id = fields
+                .remove("next_layer_id")
+                .ok_or("project is missing next_layer_id")?
+                .parse::<u64>()
+                .map_err(|_| "invalid next_layer_id")?;
+            let active_layer_id = if version >= 24 {
+                fields
+                    .remove("active_layer_id")
+                    .ok_or("project is missing active_layer_id")?
+                    .parse::<u64>()
+                    .map_err(|_| "invalid active_layer_id")?
+            } else {
+                DEFAULT_SCENE_LAYER_ID
+            };
+            let mut layers = Vec::with_capacity(layer_count);
+            for index in 0..layer_count {
+                let id = fields
+                    .remove(format!("layer_{index}_id").as_str())
+                    .ok_or_else(|| format!("project is missing layer_{index}_id"))?
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid layer_{index}_id"))?;
+                let name = hex_decode(
+                    fields
+                        .remove(format!("layer_{index}_name_hex").as_str())
+                        .ok_or_else(|| format!("project is missing layer_{index}_name_hex"))?,
+                )?;
+                let color_fields: Vec<_> = fields
+                    .remove(format!("layer_{index}_color_rgb").as_str())
+                    .ok_or_else(|| format!("project is missing layer_{index}_color_rgb"))?
+                    .split(',')
+                    .collect();
+                if color_fields.len() != 3 {
+                    return Err(format!("invalid layer_{index}_color_rgb").into());
+                }
+                let color_rgb = [
+                    color_fields[0]
+                        .parse::<u8>()
+                        .map_err(|_| format!("invalid layer_{index}_color_rgb"))?,
+                    color_fields[1]
+                        .parse::<u8>()
+                        .map_err(|_| format!("invalid layer_{index}_color_rgb"))?,
+                    color_fields[2]
+                        .parse::<u8>()
+                        .map_err(|_| format!("invalid layer_{index}_color_rgb"))?,
+                ];
+                let visible = fields
+                    .remove(format!("layer_{index}_visible").as_str())
+                    .ok_or_else(|| format!("project is missing layer_{index}_visible"))?
+                    .parse::<bool>()
+                    .map_err(|_| format!("invalid layer_{index}_visible"))?;
+                let locked = fields
+                    .remove(format!("layer_{index}_locked").as_str())
+                    .ok_or_else(|| format!("project is missing layer_{index}_locked"))?
+                    .parse::<bool>()
+                    .map_err(|_| format!("invalid layer_{index}_locked"))?;
+                layers.push(SceneLayerData {
+                    id,
+                    name,
+                    color_rgb,
+                    visible,
+                    locked,
+                });
+            }
+            (layers, next_layer_id, active_layer_id)
+        };
+        let layer_ids: std::collections::BTreeSet<_> =
+            layers.iter().map(|layer| layer.id).collect();
+        if layer_ids.len() != layers.len()
+            || !layer_ids.contains(&DEFAULT_SCENE_LAYER_ID)
+            || !layer_ids.contains(&active_layer_id)
+            || next_layer_id == 0
+            || layers.iter().any(|layer| layer.id >= next_layer_id)
+        {
+            return Err("project layer IDs are invalid".into());
+        }
+        let mut layer_names = std::collections::BTreeSet::new();
+        for layer in &layers {
+            let normalized_name = layer.name.trim().to_lowercase();
+            if normalized_name.is_empty()
+                || layer.name.chars().count() > 64
+                || layer.name.chars().any(char::is_control)
+                || !layer_names.insert(normalized_name)
+            {
+                return Err("project layer names must be non-empty and unique".into());
+            }
+        }
         let mut objects = Vec::with_capacity(count);
         let mut ids = std::collections::BTreeSet::new();
         for index in 0..count {
@@ -2047,12 +2267,28 @@ impl SceneDocument {
             if id == 0 || !ids.insert(id) {
                 return Err("scene object IDs must be unique positive numbers".into());
             }
+            let layer_id = if version == 22 {
+                DEFAULT_SCENE_LAYER_ID
+            } else {
+                fields
+                    .remove(format!("object_{index}_layer_id").as_str())
+                    .ok_or_else(|| format!("project is missing object_{index}_layer_id"))?
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid object_{index}_layer_id"))?
+            };
+            if !layer_ids.contains(&layer_id) {
+                return Err(format!("object_{index} refers to a missing layer").into());
+            }
             let encoded_model = fields
                 .remove(format!("object_{index}_model_hex").as_str())
                 .ok_or_else(|| format!("project is missing object_{index}_model_hex"))?;
             let model_contents = hex_decode(encoded_model)?;
             let model = PrimitiveModel::parse(&model_contents)?;
-            objects.push(SceneObjectData { id, model });
+            objects.push(SceneObjectData {
+                id,
+                model,
+                layer_id,
+            });
         }
         if !fields.is_empty() {
             return Err(format!(
@@ -2067,6 +2303,9 @@ impl SceneDocument {
         Ok(Self {
             next_object_id,
             objects,
+            next_layer_id,
+            active_layer_id,
+            layers,
         })
     }
 }
@@ -2115,7 +2354,10 @@ fn save_scene(path: &Path, document: &SceneDocument) -> Result<(), Box<dyn Error
 
 fn load_scene(path: &Path) -> Result<SceneDocument, Box<dyn Error>> {
     let contents = fs::read_to_string(path)?;
-    if contents.lines().next() == Some("OPENJEWELCAD_PROJECT=22") {
+    if matches!(
+        contents.lines().next(),
+        Some("OPENJEWELCAD_PROJECT=22" | "OPENJEWELCAD_PROJECT=23" | "OPENJEWELCAD_PROJECT=24")
+    ) {
         SceneDocument::parse(&contents)
     } else {
         Ok(SceneDocument::from_single(PrimitiveModel::parse(
@@ -2154,7 +2396,10 @@ fn replace_file(source: &Path, destination: &Path) -> std::io::Result<()> {
 
 fn load_model(path: &Path) -> Result<PrimitiveModel, Box<dyn Error>> {
     let contents = fs::read_to_string(path)?;
-    if contents.lines().next() == Some("OPENJEWELCAD_PROJECT=22") {
+    if matches!(
+        contents.lines().next(),
+        Some("OPENJEWELCAD_PROJECT=22" | "OPENJEWELCAD_PROJECT=23" | "OPENJEWELCAD_PROJECT=24")
+    ) {
         let scene = SceneDocument::parse(&contents)?;
         return match scene.objects.as_slice() {
             [object] => Ok(object.model),
@@ -3590,14 +3835,48 @@ mod tests {
         let first = PrimitiveModel::new(PrimitiveKind::Box, [2.0, 3.0, 4.0]).unwrap();
         let second = PrimitiveModel::new(PrimitiveKind::Sphere, [1.5, 0.0, 0.0]).unwrap();
         let first_id = scene.add_model(first).unwrap();
-        let second_id = scene.add_model(second).unwrap();
+        scene.layers.push(SceneLayerData {
+            id: 2,
+            name: "Stones".into(),
+            color_rgb: [88, 172, 222],
+            visible: false,
+            locked: true,
+        });
+        scene.next_layer_id = 3;
+        scene.active_layer_id = 2;
+        let second_id = scene.add_model_to_layer(second, 2).unwrap();
         assert_eq!((first_id, second_id), (1, 2));
         let reopened = SceneDocument::parse(&scene.serialize().unwrap()).unwrap();
         assert_eq!(reopened, scene);
+        assert_eq!(reopened.active_layer_id, 2);
+        assert_eq!(reopened.objects[1].layer_id, 2);
+        assert!(!reopened.layers[1].visible);
+        assert!(reopened.layers[1].locked);
 
         assert!(scene.remove_object(first_id));
         let third_id = scene.add_model(first).unwrap();
         assert_eq!(third_id, 3, "deleted IDs are not reused");
+    }
+
+    #[test]
+    fn scene_projects_migrate_versions_22_and_23_to_layered_format() {
+        let model = PrimitiveModel::new(PrimitiveKind::Box, [2.0, 3.0, 4.0]).unwrap();
+        let legacy_v22 = format!(
+            "OPENJEWELCAD_PROJECT=22\nscene_object_count=1\nnext_object_id=2\nobject_0_id=1\nobject_0_model_hex={}\n",
+            hex_encode(model.serialize().as_bytes())
+        );
+        let migrated_v22 = SceneDocument::parse(&legacy_v22).unwrap();
+        assert_eq!(migrated_v22.layers, vec![SceneLayerData::default_layer()]);
+        assert_eq!(migrated_v22.objects[0].layer_id, DEFAULT_SCENE_LAYER_ID);
+
+        let source_v24 = SceneDocument::from_single(model)
+            .serialize()
+            .unwrap()
+            .replace("OPENJEWELCAD_PROJECT=24", "OPENJEWELCAD_PROJECT=23")
+            .replace("active_layer_id=1\n", "");
+        let migrated_v23 = SceneDocument::parse(&source_v24).unwrap();
+        assert_eq!(migrated_v23.active_layer_id, DEFAULT_SCENE_LAYER_ID);
+        assert_eq!(migrated_v23.objects[0].layer_id, DEFAULT_SCENE_LAYER_ID);
     }
 
     #[test]
