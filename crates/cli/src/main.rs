@@ -31,7 +31,10 @@ enum PrimitiveKind {
     LineSurface,
     OpenPolylineCurve,
     OpenPolylineSurface,
+    BezierCurve,
+    BezierSurface,
     RevolvedSurface,
+    RevolvedBezierSurface,
     PolylineCurve,
     ArcCurve,
     ArcSurface,
@@ -63,7 +66,10 @@ impl PrimitiveKind {
             Self::LineSurface => "line-surface",
             Self::OpenPolylineCurve => "open-polyline-curve",
             Self::OpenPolylineSurface => "open-polyline-surface",
+            Self::BezierCurve => "bezier-curve",
+            Self::BezierSurface => "bezier-surface",
             Self::RevolvedSurface => "revolved-surface",
+            Self::RevolvedBezierSurface => "bezier-revolved-surface",
             Self::PolylineCurve => "polyline-curve",
             Self::ArcCurve => "arc-curve",
             Self::ArcSurface => "arc-surface",
@@ -95,7 +101,10 @@ impl PrimitiveKind {
             "line-surface" => Some(Self::LineSurface),
             "open-polyline-curve" => Some(Self::OpenPolylineCurve),
             "open-polyline-surface" => Some(Self::OpenPolylineSurface),
+            "bezier-curve" => Some(Self::BezierCurve),
+            "bezier-surface" => Some(Self::BezierSurface),
             "revolved-surface" => Some(Self::RevolvedSurface),
+            "bezier-revolved-surface" => Some(Self::RevolvedBezierSurface),
             "polyline-curve" => Some(Self::PolylineCurve),
             "arc-curve" => Some(Self::ArcCurve),
             "arc-surface" => Some(Self::ArcSurface),
@@ -128,7 +137,10 @@ impl PrimitiveKind {
             Self::LineSurface => "Line surface",
             Self::OpenPolylineCurve => "Open polyline curve",
             Self::OpenPolylineSurface => "Open polyline surface",
+            Self::BezierCurve => "Cubic Bezier curve",
+            Self::BezierSurface => "Bezier surface",
             Self::RevolvedSurface => "Revolved surface",
+            Self::RevolvedBezierSurface => "Revolved Bezier surface",
             Self::PolylineCurve => "Closed polyline curve",
             Self::ArcCurve => "Arc curve",
             Self::ArcSurface => "Arc surface",
@@ -158,10 +170,11 @@ impl PrimitiveKind {
             Self::RoundBrilliant => &["diameter_mm", "height_mm", "table_diameter_mm"],
             Self::LineCurve
             | Self::OpenPolylineCurve
+            | Self::BezierCurve
             | Self::PolylineCurve
             | Self::PlanarSurface => &[],
-            Self::LineSurface | Self::OpenPolylineSurface => &["height_mm"],
-            Self::RevolvedSurface => &[],
+            Self::LineSurface | Self::OpenPolylineSurface | Self::BezierSurface => &["height_mm"],
+            Self::RevolvedSurface | Self::RevolvedBezierSurface => &[],
             Self::ArcCurve => &["radius_mm"],
             Self::ArcSurface => &["radius_mm", "height_mm"],
             Self::CircleCurve | Self::PlanarCircleSurface => &["radius_mm"],
@@ -187,10 +200,13 @@ impl PrimitiveKind {
             Self::RoundBrilliant => &["Girdle diameter", "Total height", "Table diameter"],
             Self::LineCurve
             | Self::OpenPolylineCurve
+            | Self::BezierCurve
             | Self::PolylineCurve
             | Self::PlanarSurface => &[],
-            Self::LineSurface | Self::OpenPolylineSurface => &["Extrusion height"],
-            Self::RevolvedSurface => &[],
+            Self::LineSurface | Self::OpenPolylineSurface | Self::BezierSurface => {
+                &["Extrusion height"]
+            }
+            Self::RevolvedSurface | Self::RevolvedBezierSurface => &[],
             Self::ArcCurve => &["Radius"],
             Self::ArcSurface => &["Radius", "Extrusion height"],
             Self::CircleCurve | Self::PlanarCircleSurface => &["Radius"],
@@ -216,10 +232,11 @@ impl PrimitiveKind {
             Self::RoundBrilliant => [6.0, 3.6, 3.3],
             Self::LineCurve
             | Self::OpenPolylineCurve
+            | Self::BezierCurve
             | Self::PolylineCurve
             | Self::PlanarSurface => [0.0, 0.0, 0.0],
-            Self::LineSurface | Self::OpenPolylineSurface => [5.0, 0.0, 0.0],
-            Self::RevolvedSurface => [0.0; 3],
+            Self::LineSurface | Self::OpenPolylineSurface | Self::BezierSurface => [5.0, 0.0, 0.0],
+            Self::RevolvedSurface | Self::RevolvedBezierSurface => [0.0; 3],
             Self::ArcCurve => [5.0, 0.0, 0.0],
             Self::ArcSurface => [5.0, 5.0, 0.0],
             Self::CircleCurve | Self::PlanarCircleSurface => [5.0, 0.0, 0.0],
@@ -244,9 +261,12 @@ impl PrimitiveKind {
             Self::PolylineCurve
                 | Self::LineCurve
                 | Self::OpenPolylineCurve
+                | Self::BezierCurve
                 | Self::LineSurface
                 | Self::OpenPolylineSurface
+                | Self::BezierSurface
                 | Self::RevolvedSurface
+                | Self::RevolvedBezierSurface
                 | Self::ArcCurve
                 | Self::ArcSurface
                 | Self::CircleCurve
@@ -262,6 +282,7 @@ impl PrimitiveKind {
             self,
             Self::LineCurve
                 | Self::OpenPolylineCurve
+                | Self::BezierCurve
                 | Self::PolylineCurve
                 | Self::ArcCurve
                 | Self::CircleCurve
@@ -277,8 +298,10 @@ impl PrimitiveKind {
                 | Self::PlanarEllipseSurface
                 | Self::LineSurface
                 | Self::OpenPolylineSurface
+                | Self::BezierSurface
                 | Self::ArcSurface
                 | Self::RevolvedSurface
+                | Self::RevolvedBezierSurface
         )
     }
 
@@ -293,14 +316,34 @@ impl PrimitiveKind {
     fn uses_vector_extrusion(self) -> bool {
         matches!(
             self,
-            Self::LineSurface | Self::OpenPolylineSurface | Self::ArcSurface
+            Self::LineSurface
+                | Self::OpenPolylineSurface
+                | Self::BezierSurface
+                | Self::ArcSurface
+                | Self::ExtrudedPolygon
+                | Self::ExtrudedCircle
+                | Self::ExtrudedEllipse
         )
+    }
+
+    fn vector_extrusion_project_version(self) -> Option<u32> {
+        match self {
+            Self::LineSurface | Self::OpenPolylineSurface | Self::ArcSurface => Some(17),
+            Self::BezierSurface => Some(19),
+            Self::ExtrudedPolygon | Self::ExtrudedCircle | Self::ExtrudedEllipse => Some(18),
+            _ => None,
+        }
     }
 
     fn uses_open_polyline(self) -> bool {
         matches!(
             self,
-            Self::OpenPolylineCurve | Self::OpenPolylineSurface | Self::RevolvedSurface
+            Self::OpenPolylineCurve
+                | Self::OpenPolylineSurface
+                | Self::BezierCurve
+                | Self::BezierSurface
+                | Self::RevolvedSurface
+                | Self::RevolvedBezierSurface
         )
     }
 
@@ -361,9 +404,19 @@ struct OpenPolylineFeature {
 }
 
 impl OpenPolylineFeature {
+    fn bezier_default() -> Self {
+        Self::from_points(&[[-5.0, 0.0], [-2.0, 6.0], [2.0, -6.0], [5.0, 0.0]])
+            .expect("the default cubic Bezier control points are valid")
+    }
+
     fn revolved_surface_default() -> Self {
         Self::from_points(&[[5.0, -2.0], [5.0, 2.0]])
             .expect("the default revolved profile is valid")
+    }
+
+    fn revolved_bezier_default() -> Self {
+        Self::from_points(&[[5.0, -2.0], [6.0, -1.0], [6.0, 1.0], [5.0, 2.0]])
+            .expect("the default revolved Bezier control points are valid")
     }
 
     fn from_points(points: &[[f64; 2]]) -> Result<Self, Box<dyn Error>> {
@@ -668,6 +721,13 @@ fn validate_extrusion_direction(direction: [f64; 3]) -> Result<[f64; 3], Box<dyn
     Ok(direction)
 }
 
+fn validate_revolution_angle(angle_deg: f64) -> Result<f64, Box<dyn Error>> {
+    if !angle_deg.is_finite() || !(0.0 < angle_deg && angle_deg <= 360.0) {
+        return Err("revolution angle must be finite and between 0 and 360 degrees".into());
+    }
+    Ok(angle_deg)
+}
+
 fn polygon_cross(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
     (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
 }
@@ -922,6 +982,7 @@ struct PrimitiveModel {
     line: Option<LineFeature>,
     open_polyline: Option<OpenPolylineFeature>,
     extrusion_direction: [f64; 3],
+    revolution_angle_deg: f64,
     transform: TransformParams,
     material_density_g_cm3: Option<f64>,
     boolean: Option<BooleanFeature>,
@@ -981,10 +1042,18 @@ impl PrimitiveModel {
             line: kind.uses_line().then(LineFeature::default),
             open_polyline: if kind == PrimitiveKind::RevolvedSurface {
                 Some(OpenPolylineFeature::revolved_surface_default())
+            } else if kind == PrimitiveKind::RevolvedBezierSurface {
+                Some(OpenPolylineFeature::revolved_bezier_default())
+            } else if matches!(
+                kind,
+                PrimitiveKind::BezierCurve | PrimitiveKind::BezierSurface
+            ) {
+                Some(OpenPolylineFeature::bezier_default())
             } else {
                 kind.uses_open_polyline().then(OpenPolylineFeature::default)
             },
             extrusion_direction: [0.0, 0.0, 1.0],
+            revolution_angle_deg: 360.0,
             transform: TransformParams::IDENTITY,
             material_density_g_cm3: None,
             boolean: None,
@@ -999,9 +1068,44 @@ impl PrimitiveModel {
 
     fn with_extrusion_direction(mut self, direction: [f64; 3]) -> Result<Self, Box<dyn Error>> {
         if !self.kind.uses_vector_extrusion() {
-            return Err("extrusion direction applies only to open-curve surface features".into());
+            return Err("extrusion direction applies only to an extrusion feature".into());
         }
         self.extrusion_direction = validate_extrusion_direction(direction)?;
+        if matches!(
+            self.kind,
+            PrimitiveKind::ExtrudedPolygon
+                | PrimitiveKind::ExtrudedCircle
+                | PrimitiveKind::ExtrudedEllipse
+        ) && direction[2].abs() <= direction[0].hypot(direction[1]).hypot(direction[2]) * 1e-12
+        {
+            return Err(
+                "closed-profile solid extrusion direction must include a Z component".into(),
+            );
+        }
+        Ok(self)
+    }
+
+    fn with_revolution_angle(mut self, angle_deg: f64) -> Result<Self, Box<dyn Error>> {
+        if !matches!(
+            self.kind,
+            PrimitiveKind::RevolvedSurface | PrimitiveKind::RevolvedBezierSurface
+        ) {
+            return Err("revolution angle applies only to revolved surface features".into());
+        }
+        self.revolution_angle_deg = validate_revolution_angle(angle_deg)?;
+        Ok(self)
+    }
+
+    fn with_revolution_angle_if_supported(
+        mut self,
+        angle_deg: f64,
+    ) -> Result<Self, Box<dyn Error>> {
+        if matches!(
+            self.kind,
+            PrimitiveKind::RevolvedSurface | PrimitiveKind::RevolvedBezierSurface
+        ) {
+            self.revolution_angle_deg = validate_revolution_angle(angle_deg)?;
+        }
         Ok(self)
     }
 
@@ -1049,7 +1153,22 @@ impl PrimitiveModel {
     ) -> Result<Self, Box<dyn Error>> {
         if self.kind.uses_open_polyline() {
             let feature = open_polyline.unwrap_or_default();
-            self.open_polyline = Some(OpenPolylineFeature::from_points(feature.points())?);
+            if matches!(
+                self.kind,
+                PrimitiveKind::BezierCurve
+                    | PrimitiveKind::BezierSurface
+                    | PrimitiveKind::RevolvedBezierSurface
+            ) && feature.point_count != 4
+            {
+                return Err("a cubic Bezier feature requires exactly four control points".into());
+            }
+            let feature = OpenPolylineFeature::from_points(feature.points())?;
+            if self.kind == PrimitiveKind::RevolvedBezierSurface
+                && feature.points().iter().any(|point| point[0] <= 1e-9)
+            {
+                return Err("revolved Bezier control points must stay at positive X radius".into());
+            }
+            self.open_polyline = Some(feature);
         } else if open_polyline.is_some() {
             return Err(
                 "open polyline points can only be stored on an open path curve or surface".into(),
@@ -1082,7 +1201,7 @@ impl PrimitiveModel {
 
     fn serialize(self) -> String {
         let mut content = format!(
-            "OPENJEWELCAD_PROJECT=17\nfeature_type={}\n",
+            "OPENJEWELCAD_PROJECT=21\nfeature_type={}\n",
             self.kind.name()
         );
         for (index, name) in self.kind.parameter_names().iter().enumerate() {
@@ -1109,6 +1228,15 @@ impl PrimitiveModel {
                 self.extrusion_direction[0],
                 self.extrusion_direction[1],
                 self.extrusion_direction[2]
+            ));
+        }
+        if matches!(
+            self.kind,
+            PrimitiveKind::RevolvedSurface | PrimitiveKind::RevolvedBezierSurface
+        ) {
+            content.push_str(&format!(
+                "revolution_angle_deg={:.17}\n",
+                self.revolution_angle_deg
             ));
         }
         if let Some(open_polyline) = self.open_polyline {
@@ -1220,7 +1348,7 @@ impl PrimitiveModel {
             .ok_or("unsupported or missing project version")?
             .parse::<u32>()
             .map_err(|_| "invalid project version")?;
-        if !(1..=17).contains(&version) {
+        if !(1..=21).contains(&version) {
             return Err("unsupported or missing project version".into());
         }
         let kind_name = fields
@@ -1281,6 +1409,37 @@ impl PrimitiveModel {
         if kind == PrimitiveKind::RevolvedSurface && version < 15 {
             return Err("revolved surface projects require version 15 or newer".into());
         }
+        if matches!(
+            kind,
+            PrimitiveKind::BezierCurve | PrimitiveKind::BezierSurface
+        ) && version < 19
+        {
+            return Err("Bezier projects require version 19 or newer".into());
+        }
+        if kind == PrimitiveKind::RevolvedBezierSurface && version < 20 {
+            return Err("revolved Bezier surface projects require version 20 or newer".into());
+        }
+        let revolution_angle_deg = if matches!(
+            kind,
+            PrimitiveKind::RevolvedSurface | PrimitiveKind::RevolvedBezierSurface
+        ) {
+            match fields.remove("revolution_angle_deg") {
+                Some(value) if version >= 21 => validate_revolution_angle(
+                    value
+                        .parse::<f64>()
+                        .map_err(|_| "invalid revolution_angle_deg")?,
+                )?,
+                Some(_) => {
+                    return Err("revolution_angle_deg requires project version 21 or newer".into())
+                }
+                None if version >= 21 => {
+                    return Err("project is missing revolution_angle_deg".into())
+                }
+                None => 360.0,
+            }
+        } else {
+            360.0
+        };
         let mut values = [0.0; 3];
         for (index, name) in kind.parameter_names().iter().enumerate() {
             let value = fields
@@ -1336,6 +1495,15 @@ impl PrimitiveModel {
                     format!("open_polyline_point_count must be 2..={MAX_PROFILE_POINTS}").into(),
                 );
             }
+            if matches!(
+                kind,
+                PrimitiveKind::BezierCurve
+                    | PrimitiveKind::BezierSurface
+                    | PrimitiveKind::RevolvedBezierSurface
+            ) && count != 4
+            {
+                return Err("Bezier projects must contain exactly four control points".into());
+            }
             let mut points = Vec::with_capacity(count);
             for index in 0..count {
                 let x_key = format!("open_polyline_{index}_x_mm");
@@ -1361,14 +1529,16 @@ impl PrimitiveModel {
         } else {
             TransformParams::IDENTITY
         };
-        let extrusion_direction = if kind.uses_vector_extrusion() {
+        let extrusion_direction = if let Some(direction_version) =
+            kind.vector_extrusion_project_version()
+        {
             let keys = [
                 "extrusion_direction_x",
                 "extrusion_direction_y",
                 "extrusion_direction_z",
             ];
             let present = keys.map(|key| fields.contains_key(key));
-            if version >= 17 && present.iter().any(|present| !present) {
+            if version >= direction_version && present.iter().any(|present| !present) {
                 return Err("project is missing an extrusion direction component".into());
             }
             if present.iter().any(|present| *present) && present.iter().any(|present| !present) {
@@ -1384,8 +1554,12 @@ impl PrimitiveModel {
                         .map_err(|_| format!("invalid {key}"))?;
                 }
                 let direction = validate_extrusion_direction(direction)?;
-                if version < 17 && direction != [0.0, 0.0, 1.0] {
-                    return Err("custom extrusion directions require project version 17".into());
+                if version < direction_version && direction != [0.0, 0.0, 1.0] {
+                    return Err(format!(
+                        "custom extrusion directions for {} require project version {direction_version}",
+                        kind.name()
+                    )
+                    .into());
                 }
                 direction
             } else {
@@ -1507,6 +1681,7 @@ impl PrimitiveModel {
         }
         let model = Self::new(kind, values)?
             .with_transform(transform)?
+            .with_revolution_angle_if_supported(revolution_angle_deg)?
             .with_extrusion_direction_if_supported(extrusion_direction)?
             .with_material_density(density_g_cm3)?
             .with_profile(profile)?
@@ -1526,6 +1701,7 @@ impl PrimitiveModel {
             self.line,
             self.open_polyline,
             self.extrusion_direction,
+            self.revolution_angle_deg,
             kernel,
         )?;
         let mut result = base;
@@ -1539,6 +1715,7 @@ impl PrimitiveModel {
                 None,
                 None,
                 [0.0, 0.0, 1.0],
+                360.0,
                 kernel,
             )?;
             result = result.boolean_with(&tool, boolean.operation.kernel_operation(), 1e-7)?;
@@ -1608,6 +1785,7 @@ fn create_primitive_shape(
     line: Option<LineFeature>,
     open_polyline: Option<OpenPolylineFeature>,
     extrusion_direction: [f64; 3],
+    revolution_angle_deg: f64,
     kernel: &Kernel,
 ) -> Result<Shape, openjewelcad_cad_ffi::KernelError> {
     let shape = match kind {
@@ -1648,9 +1826,28 @@ fn create_primitive_shape(
                 extrusion_direction,
             )
         }
+        PrimitiveKind::BezierCurve => {
+            let bezier = open_polyline.unwrap_or_else(OpenPolylineFeature::bezier_default);
+            kernel.bezier_curve_mm(bezier.points())
+        }
+        PrimitiveKind::BezierSurface => {
+            let bezier = open_polyline.unwrap_or_else(OpenPolylineFeature::bezier_default);
+            kernel.extruded_bezier_surface_vector_mm(
+                bezier.points(),
+                values[0],
+                extrusion_direction,
+            )
+        }
+        PrimitiveKind::RevolvedBezierSurface => {
+            let bezier = open_polyline.unwrap_or_else(OpenPolylineFeature::revolved_bezier_default);
+            kernel.revolved_bezier_surface_angle_mm(bezier.points(), revolution_angle_deg)
+        }
         PrimitiveKind::RevolvedSurface => {
             let open_polyline = open_polyline.unwrap_or_default();
-            kernel.revolved_open_polyline_surface_mm(open_polyline.points())
+            kernel.revolved_open_polyline_surface_angle_mm(
+                open_polyline.points(),
+                revolution_angle_deg,
+            )
         }
         PrimitiveKind::PolylineCurve => kernel.closed_polyline_mm(profile.points()),
         PrimitiveKind::ArcCurve => {
@@ -1674,10 +1871,14 @@ fn create_primitive_shape(
         PrimitiveKind::PlanarEllipseSurface => {
             kernel.planar_ellipse_surface_mm(values[0], values[1])
         }
-        PrimitiveKind::ExtrudedPolygon => kernel.extruded_polygon_mm(profile.points(), values[0]),
-        PrimitiveKind::ExtrudedCircle => kernel.extruded_circle_mm(values[0], values[1]),
+        PrimitiveKind::ExtrudedPolygon => {
+            kernel.extruded_polygon_vector_mm(profile.points(), values[0], extrusion_direction)
+        }
+        PrimitiveKind::ExtrudedCircle => {
+            kernel.extruded_circle_vector_mm(values[0], values[1], extrusion_direction)
+        }
         PrimitiveKind::ExtrudedEllipse => {
-            kernel.extruded_ellipse_mm(values[0], values[1], values[2])
+            kernel.extruded_ellipse_vector_mm(values[0], values[1], values[2], extrusion_direction)
         }
         PrimitiveKind::RevolvedSolid => kernel.revolved_polygon_mm(profile.points()),
     }?;
@@ -1717,6 +1918,605 @@ fn save_model(path: &Path, model: PrimitiveModel) -> Result<(), Box<dyn Error>> 
     Ok(())
 }
 
+const SCENE_PROJECT_VERSION: u32 = 28;
+const MAX_SCENE_OBJECTS: usize = 4096;
+const MAX_SCENE_LAYERS: usize = 128;
+const DEFAULT_SCENE_LAYER_ID: u64 = 1;
+const MAX_SCENE_OBJECT_NAME_CHARS: usize = 64;
+const MAX_SCENE_OBJECT_NAME_BYTES: usize = MAX_SCENE_OBJECT_NAME_CHARS * 4;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SceneLayerData {
+    id: u64,
+    name: String,
+    color_rgb: [u8; 3],
+    visible: bool,
+    locked: bool,
+}
+
+impl SceneLayerData {
+    fn default_layer() -> Self {
+        Self {
+            id: DEFAULT_SCENE_LAYER_ID,
+            name: "Default".into(),
+            color_rgb: [211, 155, 76],
+            visible: true,
+            locked: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SceneObjectName {
+    bytes: [u8; MAX_SCENE_OBJECT_NAME_BYTES],
+    byte_len: u16,
+}
+
+impl SceneObjectName {
+    fn new(value: &str) -> Result<Self, Box<dyn Error>> {
+        let value = value.trim();
+        if value.is_empty()
+            || value.chars().count() > MAX_SCENE_OBJECT_NAME_CHARS
+            || value.chars().any(char::is_control)
+        {
+            return Err(format!(
+                "object names must contain 1 to {MAX_SCENE_OBJECT_NAME_CHARS} printable characters"
+            )
+            .into());
+        }
+        let value_bytes = value.as_bytes();
+        let mut bytes = [0; MAX_SCENE_OBJECT_NAME_BYTES];
+        bytes[..value_bytes.len()].copy_from_slice(value_bytes);
+        Ok(Self {
+            bytes,
+            byte_len: value_bytes.len() as u16,
+        })
+    }
+
+    fn generated(id: u64, kind: PrimitiveKind) -> Self {
+        Self::new(&format!("{} {id}", kind.display_name()))
+            .expect("generated object names meet the name limits")
+    }
+
+    fn copied_from(&self, id: u64) -> Self {
+        let suffix = format!(" Copy {id}");
+        let prefix_limit = MAX_SCENE_OBJECT_NAME_CHARS - suffix.chars().count();
+        let prefix: String = self.as_str().chars().take(prefix_limit).collect();
+        Self::new(&format!("{prefix}{suffix}")).expect("generated copy names meet the name limits")
+    }
+
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..self.byte_len as usize])
+            .expect("scene object names are validated UTF-8")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SceneObjectData {
+    id: u64,
+    model: PrimitiveModel,
+    layer_id: u64,
+    visible: bool,
+    locked: bool,
+    name: SceneObjectName,
+    group_id: Option<u64>,
+}
+
+impl SceneObjectData {
+    fn new(id: u64, model: PrimitiveModel) -> Self {
+        Self {
+            id,
+            model,
+            layer_id: DEFAULT_SCENE_LAYER_ID,
+            visible: true,
+            locked: false,
+            name: SceneObjectName::generated(id, model.kind),
+            group_id: None,
+        }
+    }
+
+    fn in_layer(id: u64, model: PrimitiveModel, layer_id: u64) -> Self {
+        Self {
+            id,
+            model,
+            layer_id,
+            visible: true,
+            locked: false,
+            name: SceneObjectName::generated(id, model.kind),
+            group_id: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct SceneDocument {
+    next_object_id: u64,
+    objects: Vec<SceneObjectData>,
+    next_group_id: u64,
+    next_layer_id: u64,
+    active_layer_id: u64,
+    layers: Vec<SceneLayerData>,
+}
+
+impl SceneDocument {
+    fn new() -> Self {
+        Self {
+            next_object_id: 1,
+            objects: Vec::new(),
+            next_group_id: 1,
+            next_layer_id: DEFAULT_SCENE_LAYER_ID + 1,
+            active_layer_id: DEFAULT_SCENE_LAYER_ID,
+            layers: vec![SceneLayerData::default_layer()],
+        }
+    }
+
+    fn from_single(model: PrimitiveModel) -> Self {
+        Self {
+            next_object_id: 2,
+            objects: vec![SceneObjectData::new(1, model)],
+            next_group_id: 1,
+            next_layer_id: DEFAULT_SCENE_LAYER_ID + 1,
+            active_layer_id: DEFAULT_SCENE_LAYER_ID,
+            layers: vec![SceneLayerData::default_layer()],
+        }
+    }
+
+    #[cfg(test)]
+    fn add_model(&mut self, model: PrimitiveModel) -> Result<u64, Box<dyn Error>> {
+        self.add_model_to_layer(model, DEFAULT_SCENE_LAYER_ID)
+    }
+
+    #[cfg(test)]
+    fn add_model_to_layer(
+        &mut self,
+        model: PrimitiveModel,
+        layer_id: u64,
+    ) -> Result<u64, Box<dyn Error>> {
+        if self.objects.len() >= MAX_SCENE_OBJECTS {
+            return Err(
+                format!("a project can contain at most {MAX_SCENE_OBJECTS} objects").into(),
+            );
+        }
+        if !self.layers.iter().any(|layer| layer.id == layer_id) {
+            return Err("object refers to a missing scene layer".into());
+        }
+        let id = self.next_object_id;
+        let next_id = id
+            .checked_add(1)
+            .ok_or("scene object ID space is exhausted")?;
+        self.objects.push(SceneObjectData {
+            id,
+            model,
+            layer_id,
+            visible: true,
+            locked: false,
+            name: SceneObjectName::generated(id, model.kind),
+            group_id: None,
+        });
+        self.next_object_id = next_id;
+        Ok(id)
+    }
+
+    #[cfg(test)]
+    fn remove_object(&mut self, id: u64) -> bool {
+        let Some(index) = self.objects.iter().position(|object| object.id == id) else {
+            return false;
+        };
+        self.objects.remove(index);
+        true
+    }
+
+    fn serialize(&self) -> Result<String, Box<dyn Error>> {
+        if self.objects.len() > MAX_SCENE_OBJECTS {
+            return Err(
+                format!("a project can contain at most {MAX_SCENE_OBJECTS} objects").into(),
+            );
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        for object in &self.objects {
+            if object.id == 0 || !ids.insert(object.id) {
+                return Err("scene object IDs must be unique positive numbers".into());
+            }
+        }
+        if self.next_object_id == 0
+            || self
+                .objects
+                .iter()
+                .any(|object| object.id >= self.next_object_id)
+        {
+            return Err("next scene object ID must be greater than every saved object ID".into());
+        }
+        if self.next_group_id == 0
+            || self
+                .objects
+                .iter()
+                .filter_map(|object| object.group_id)
+                .any(|group_id| group_id >= self.next_group_id)
+        {
+            return Err("next_group_id must be greater than every saved group ID".into());
+        }
+        if self.layers.is_empty() || self.layers.len() > MAX_SCENE_LAYERS {
+            return Err(
+                format!("a project must contain between 1 and {MAX_SCENE_LAYERS} layers").into(),
+            );
+        }
+        let mut layer_ids = std::collections::BTreeSet::new();
+        let mut layer_names = std::collections::BTreeSet::new();
+        for layer in &self.layers {
+            let normalized_name = layer.name.trim().to_lowercase();
+            if layer.id == 0
+                || !layer_ids.insert(layer.id)
+                || normalized_name.is_empty()
+                || layer.name.chars().count() > 64
+                || layer.name.chars().any(char::is_control)
+                || !layer_names.insert(normalized_name)
+            {
+                return Err("layer IDs and names must be unique, and names must be valid".into());
+            }
+        }
+        if !layer_ids.contains(&DEFAULT_SCENE_LAYER_ID)
+            || !layer_ids.contains(&self.active_layer_id)
+            || self.next_layer_id == 0
+            || self
+                .layers
+                .iter()
+                .any(|layer| layer.id >= self.next_layer_id)
+        {
+            return Err(
+                "the default layer must exist and next_layer_id must exceed every layer ID".into(),
+            );
+        }
+        if self
+            .objects
+            .iter()
+            .any(|object| !layer_ids.contains(&object.layer_id))
+        {
+            return Err("every scene object must refer to an existing layer".into());
+        }
+
+        let mut contents = format!(
+            "OPENJEWELCAD_PROJECT={SCENE_PROJECT_VERSION}\nscene_object_count={}\nnext_object_id={}\nnext_group_id={}\nscene_layer_count={}\nnext_layer_id={}\nactive_layer_id={}\n",
+            self.objects.len(), self.next_object_id, self.next_group_id, self.layers.len(), self.next_layer_id, self.active_layer_id
+        );
+        for (index, layer) in self.layers.iter().enumerate() {
+            contents.push_str(&format!(
+                "layer_{index}_id={}\nlayer_{index}_name_hex={}\nlayer_{index}_color_rgb={},{},{}\nlayer_{index}_visible={}\nlayer_{index}_locked={}\n",
+                layer.id,
+                hex_encode(layer.name.as_bytes()),
+                layer.color_rgb[0], layer.color_rgb[1], layer.color_rgb[2],
+                layer.visible,
+                layer.locked,
+            ));
+        }
+        for (index, object) in self.objects.iter().enumerate() {
+            contents.push_str(&format!(
+                "object_{index}_id={}\nobject_{index}_layer_id={}\nobject_{index}_visible={}\nobject_{index}_locked={}\nobject_{index}_name_hex={}\nobject_{index}_group_id={}\nobject_{index}_model_hex={}\n",
+                object.id,
+                object.layer_id,
+                object.visible,
+                object.locked,
+                hex_encode(object.name.as_str().as_bytes()),
+                object.group_id.unwrap_or(0),
+                hex_encode(object.model.serialize().as_bytes())
+            ));
+        }
+        Ok(contents)
+    }
+
+    fn parse(contents: &str) -> Result<Self, Box<dyn Error>> {
+        let mut fields = BTreeMap::new();
+        for line in contents.lines() {
+            let (key, value) = line.split_once('=').ok_or("project has a malformed line")?;
+            if fields.insert(key, value).is_some() {
+                return Err(format!("duplicate project field: {key}").into());
+            }
+        }
+        let version = fields
+            .remove("OPENJEWELCAD_PROJECT")
+            .ok_or("unsupported or missing project version")?
+            .parse::<u32>()
+            .map_err(|_| "invalid project version")?;
+        if !(22..=SCENE_PROJECT_VERSION).contains(&version) {
+            return Err("unsupported or missing project version".into());
+        }
+        let count = fields
+            .remove("scene_object_count")
+            .ok_or("project is missing scene_object_count")?
+            .parse::<usize>()
+            .map_err(|_| "invalid scene_object_count")?;
+        if count > MAX_SCENE_OBJECTS {
+            return Err(format!("project contains more than {MAX_SCENE_OBJECTS} objects").into());
+        }
+        let next_object_id = fields
+            .remove("next_object_id")
+            .ok_or("project is missing next_object_id")?
+            .parse::<u64>()
+            .map_err(|_| "invalid next_object_id")?;
+        let next_group_id = if version >= 27 {
+            fields
+                .remove("next_group_id")
+                .ok_or("project is missing next_group_id")?
+                .parse::<u64>()
+                .map_err(|_| "invalid next_group_id")?
+        } else {
+            1
+        };
+        let (layers, next_layer_id, active_layer_id) = if version == 22 {
+            (
+                vec![SceneLayerData::default_layer()],
+                DEFAULT_SCENE_LAYER_ID + 1,
+                DEFAULT_SCENE_LAYER_ID,
+            )
+        } else {
+            let layer_count = fields
+                .remove("scene_layer_count")
+                .ok_or("project is missing scene_layer_count")?
+                .parse::<usize>()
+                .map_err(|_| "invalid scene_layer_count")?;
+            if layer_count == 0 || layer_count > MAX_SCENE_LAYERS {
+                return Err(
+                    format!("scene_layer_count must be between 1 and {MAX_SCENE_LAYERS}").into(),
+                );
+            }
+            let next_layer_id = fields
+                .remove("next_layer_id")
+                .ok_or("project is missing next_layer_id")?
+                .parse::<u64>()
+                .map_err(|_| "invalid next_layer_id")?;
+            let active_layer_id = if version >= 24 {
+                fields
+                    .remove("active_layer_id")
+                    .ok_or("project is missing active_layer_id")?
+                    .parse::<u64>()
+                    .map_err(|_| "invalid active_layer_id")?
+            } else {
+                DEFAULT_SCENE_LAYER_ID
+            };
+            let mut layers = Vec::with_capacity(layer_count);
+            for index in 0..layer_count {
+                let id = fields
+                    .remove(format!("layer_{index}_id").as_str())
+                    .ok_or_else(|| format!("project is missing layer_{index}_id"))?
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid layer_{index}_id"))?;
+                let name = hex_decode(
+                    fields
+                        .remove(format!("layer_{index}_name_hex").as_str())
+                        .ok_or_else(|| format!("project is missing layer_{index}_name_hex"))?,
+                )?;
+                let color_fields: Vec<_> = fields
+                    .remove(format!("layer_{index}_color_rgb").as_str())
+                    .ok_or_else(|| format!("project is missing layer_{index}_color_rgb"))?
+                    .split(',')
+                    .collect();
+                if color_fields.len() != 3 {
+                    return Err(format!("invalid layer_{index}_color_rgb").into());
+                }
+                let color_rgb = [
+                    color_fields[0]
+                        .parse::<u8>()
+                        .map_err(|_| format!("invalid layer_{index}_color_rgb"))?,
+                    color_fields[1]
+                        .parse::<u8>()
+                        .map_err(|_| format!("invalid layer_{index}_color_rgb"))?,
+                    color_fields[2]
+                        .parse::<u8>()
+                        .map_err(|_| format!("invalid layer_{index}_color_rgb"))?,
+                ];
+                let visible = fields
+                    .remove(format!("layer_{index}_visible").as_str())
+                    .ok_or_else(|| format!("project is missing layer_{index}_visible"))?
+                    .parse::<bool>()
+                    .map_err(|_| format!("invalid layer_{index}_visible"))?;
+                let locked = fields
+                    .remove(format!("layer_{index}_locked").as_str())
+                    .ok_or_else(|| format!("project is missing layer_{index}_locked"))?
+                    .parse::<bool>()
+                    .map_err(|_| format!("invalid layer_{index}_locked"))?;
+                layers.push(SceneLayerData {
+                    id,
+                    name,
+                    color_rgb,
+                    visible,
+                    locked,
+                });
+            }
+            (layers, next_layer_id, active_layer_id)
+        };
+        let layer_ids: std::collections::BTreeSet<_> =
+            layers.iter().map(|layer| layer.id).collect();
+        if layer_ids.len() != layers.len()
+            || !layer_ids.contains(&DEFAULT_SCENE_LAYER_ID)
+            || !layer_ids.contains(&active_layer_id)
+            || next_layer_id == 0
+            || layers.iter().any(|layer| layer.id >= next_layer_id)
+        {
+            return Err("project layer IDs are invalid".into());
+        }
+        let mut layer_names = std::collections::BTreeSet::new();
+        for layer in &layers {
+            let normalized_name = layer.name.trim().to_lowercase();
+            if normalized_name.is_empty()
+                || layer.name.chars().count() > 64
+                || layer.name.chars().any(char::is_control)
+                || !layer_names.insert(normalized_name)
+            {
+                return Err("project layer names must be non-empty and unique".into());
+            }
+        }
+        let mut objects = Vec::with_capacity(count);
+        let mut ids = std::collections::BTreeSet::new();
+        for index in 0..count {
+            let id = fields
+                .remove(format!("object_{index}_id").as_str())
+                .ok_or_else(|| format!("project is missing object_{index}_id"))?
+                .parse::<u64>()
+                .map_err(|_| format!("invalid object_{index}_id"))?;
+            if id == 0 || !ids.insert(id) {
+                return Err("scene object IDs must be unique positive numbers".into());
+            }
+            let layer_id = if version == 22 {
+                DEFAULT_SCENE_LAYER_ID
+            } else {
+                fields
+                    .remove(format!("object_{index}_layer_id").as_str())
+                    .ok_or_else(|| format!("project is missing object_{index}_layer_id"))?
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid object_{index}_layer_id"))?
+            };
+            if !layer_ids.contains(&layer_id) {
+                return Err(format!("object_{index} refers to a missing layer").into());
+            }
+            let encoded_model = fields
+                .remove(format!("object_{index}_model_hex").as_str())
+                .ok_or_else(|| format!("project is missing object_{index}_model_hex"))?;
+            let model_contents = hex_decode(encoded_model)?;
+            let model = PrimitiveModel::parse(&model_contents)?;
+            let visible = if version >= 25 {
+                fields
+                    .remove(format!("object_{index}_visible").as_str())
+                    .ok_or_else(|| format!("project is missing object_{index}_visible"))?
+                    .parse::<bool>()
+                    .map_err(|_| format!("invalid object_{index}_visible"))?
+            } else {
+                true
+            };
+            let locked = if version >= 28 {
+                fields
+                    .remove(format!("object_{index}_locked").as_str())
+                    .ok_or_else(|| format!("project is missing object_{index}_locked"))?
+                    .parse::<bool>()
+                    .map_err(|_| format!("invalid object_{index}_locked"))?
+            } else {
+                false
+            };
+            let name = if version >= 26 {
+                let encoded_name = fields
+                    .remove(format!("object_{index}_name_hex").as_str())
+                    .ok_or_else(|| format!("project is missing object_{index}_name_hex"))?;
+                if encoded_name.len() > MAX_SCENE_OBJECT_NAME_BYTES * 2 {
+                    return Err(format!("object_{index}_name exceeds the supported length").into());
+                }
+                SceneObjectName::new(&hex_decode(encoded_name)?)?
+            } else {
+                SceneObjectName::generated(id, model.kind)
+            };
+            let group_id = if version >= 27 {
+                match fields
+                    .remove(format!("object_{index}_group_id").as_str())
+                    .ok_or_else(|| format!("project is missing object_{index}_group_id"))?
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid object_{index}_group_id"))?
+                {
+                    0 => None,
+                    group_id => Some(group_id),
+                }
+            } else {
+                None
+            };
+            objects.push(SceneObjectData {
+                id,
+                model,
+                layer_id,
+                visible,
+                locked,
+                name,
+                group_id,
+            });
+        }
+        if !fields.is_empty() {
+            return Err(format!(
+                "project contains unknown field: {}",
+                fields.keys().next().unwrap()
+            )
+            .into());
+        }
+        if next_object_id == 0 || objects.iter().any(|object| object.id >= next_object_id) {
+            return Err("next_object_id must be greater than every saved object ID".into());
+        }
+        if next_group_id == 0
+            || objects
+                .iter()
+                .filter_map(|object| object.group_id)
+                .any(|group_id| group_id >= next_group_id)
+        {
+            return Err("next_group_id must be greater than every saved group ID".into());
+        }
+        Ok(Self {
+            next_object_id,
+            objects,
+            next_group_id,
+            next_layer_id,
+            active_layer_id,
+            layers,
+        })
+    }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut encoded = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        encoded.push(HEX[(byte >> 4) as usize] as char);
+        encoded.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    encoded
+}
+
+fn hex_decode(encoded: &str) -> Result<String, Box<dyn Error>> {
+    if encoded.len() % 2 != 0 {
+        return Err("scene model contains invalid hexadecimal data".into());
+    }
+    let mut bytes = Vec::with_capacity(encoded.len() / 2);
+    for pair in encoded.as_bytes().chunks_exact(2) {
+        let high = hex_digit(pair[0]).ok_or("scene model contains invalid hexadecimal data")?;
+        let low = hex_digit(pair[1]).ok_or("scene model contains invalid hexadecimal data")?;
+        bytes.push((high << 4) | low);
+    }
+    String::from_utf8(bytes).map_err(|_| "scene model is not valid UTF-8".into())
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn save_scene(path: &Path, document: &SceneDocument) -> Result<(), Box<dyn Error>> {
+    let temporary = temporary_path(path);
+    fs::write(&temporary, document.serialize()?)?;
+    if let Err(error) = replace_file(&temporary, path) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+fn load_scene(path: &Path) -> Result<SceneDocument, Box<dyn Error>> {
+    let contents = fs::read_to_string(path)?;
+    if matches!(
+        contents.lines().next(),
+        Some(
+            "OPENJEWELCAD_PROJECT=22"
+                | "OPENJEWELCAD_PROJECT=23"
+                | "OPENJEWELCAD_PROJECT=24"
+                | "OPENJEWELCAD_PROJECT=25"
+                | "OPENJEWELCAD_PROJECT=26"
+                | "OPENJEWELCAD_PROJECT=27"
+                | "OPENJEWELCAD_PROJECT=28"
+        )
+    ) {
+        SceneDocument::parse(&contents)
+    } else {
+        Ok(SceneDocument::from_single(PrimitiveModel::parse(
+            &contents,
+        )?))
+    }
+}
+
 fn temporary_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
     name.push(format!(".tmp.{}", std::process::id()));
@@ -1746,7 +2546,27 @@ fn replace_file(source: &Path, destination: &Path) -> std::io::Result<()> {
 }
 
 fn load_model(path: &Path) -> Result<PrimitiveModel, Box<dyn Error>> {
-    PrimitiveModel::parse(&fs::read_to_string(path)?)
+    let contents = fs::read_to_string(path)?;
+    if matches!(
+        contents.lines().next(),
+        Some(
+            "OPENJEWELCAD_PROJECT=22"
+                | "OPENJEWELCAD_PROJECT=23"
+                | "OPENJEWELCAD_PROJECT=24"
+                | "OPENJEWELCAD_PROJECT=25"
+                | "OPENJEWELCAD_PROJECT=26"
+                | "OPENJEWELCAD_PROJECT=27"
+                | "OPENJEWELCAD_PROJECT=28"
+        )
+    ) {
+        let scene = SceneDocument::parse(&contents)?;
+        return match scene.objects.as_slice() {
+            [object] => Ok(object.model),
+            [] => Err("this CLI command needs a project with one object".into()),
+            _ => Err("this CLI command does not edit multi-object scene projects".into()),
+        };
+    }
+    PrimitiveModel::parse(&contents)
 }
 
 fn create_or_edit(
@@ -1868,6 +2688,154 @@ fn create_or_edit_open_polyline(action: &str, file: &str) -> Result<(), Box<dyn 
         );
     }
     save_model(path, model)?;
+    inspect(path)
+}
+
+fn create_or_edit_bezier(
+    kind: PrimitiveKind,
+    action: &str,
+    file: &str,
+    height_mm: f64,
+) -> Result<(), Box<dyn Error>> {
+    let path = Path::new(file);
+    let existing = if action == "edit" {
+        let existing = load_model(path)?;
+        if existing.kind != kind {
+            return Err(format!(
+                "{} edit can only update a matching Bezier project",
+                kind.name()
+            )
+            .into());
+        }
+        Some(existing)
+    } else {
+        None
+    };
+    let values = if kind == PrimitiveKind::BezierSurface {
+        [height_mm, 0.0, 0.0]
+    } else {
+        [0.0; 3]
+    };
+    let mut model = PrimitiveModel::new(kind, values)?;
+    if let Some(existing) = existing {
+        model.transform = existing.transform;
+        model.open_polyline = existing.open_polyline;
+        model.extrusion_direction = existing.extrusion_direction;
+    }
+    let kernel = Kernel::from_environment()?;
+    if !model.create_shape(&kernel)?.is_valid()? {
+        return Err("Bezier feature produced invalid geometry; project was not changed".into());
+    }
+    save_model(path, model)?;
+    inspect(path)
+}
+
+fn convert_bezier_surface(file: &str, height_mm: f64) -> Result<(), Box<dyn Error>> {
+    let path = Path::new(file);
+    let source = load_model(path)?;
+    if source.kind != PrimitiveKind::BezierCurve {
+        return Err("choose a cubic Bezier curve before creating its surface".into());
+    }
+    let mut surface = PrimitiveModel::new(PrimitiveKind::BezierSurface, [height_mm, 0.0, 0.0])?;
+    surface.open_polyline = source.open_polyline;
+    surface.transform = source.transform;
+    surface.extrusion_direction = source.extrusion_direction;
+    let kernel = Kernel::from_environment()?;
+    if !surface.create_shape(&kernel)?.is_valid()? {
+        return Err("Bezier extrusion produced invalid geometry; project was not changed".into());
+    }
+    save_model(path, surface)?;
+    inspect(path)
+}
+
+fn create_or_edit_revolved_bezier(
+    action: &str,
+    file: &str,
+    angle_deg: Option<f64>,
+) -> Result<(), Box<dyn Error>> {
+    let path = Path::new(file);
+    let existing = if action == "edit" {
+        let existing = load_model(path)?;
+        if existing.kind != PrimitiveKind::RevolvedBezierSurface {
+            return Err("revolved Bezier surface edit requires a matching project".into());
+        }
+        Some(existing)
+    } else {
+        None
+    };
+    let mut model = PrimitiveModel::new(PrimitiveKind::RevolvedBezierSurface, [0.0; 3])?;
+    if let Some(existing) = existing {
+        model.transform = existing.transform;
+        model.open_polyline = existing.open_polyline;
+        model.revolution_angle_deg = existing.revolution_angle_deg;
+    }
+    if let Some(angle_deg) = angle_deg {
+        model = model.with_revolution_angle(angle_deg)?;
+    }
+    let kernel = Kernel::from_environment()?;
+    if !model.create_shape(&kernel)?.is_valid()? {
+        return Err(
+            "revolved Bezier profile produced invalid geometry; project was not changed".into(),
+        );
+    }
+    save_model(path, model)?;
+    inspect(path)
+}
+
+fn create_or_edit_revolved_surface(
+    action: &str,
+    file: &str,
+    angle_deg: Option<f64>,
+) -> Result<(), Box<dyn Error>> {
+    let path = Path::new(file);
+    let existing = if action == "edit" {
+        let existing = load_model(path)?;
+        if existing.kind != PrimitiveKind::RevolvedSurface {
+            return Err("revolved-surface edit requires a matching project".into());
+        }
+        Some(existing)
+    } else {
+        None
+    };
+    let mut model = PrimitiveModel::new(PrimitiveKind::RevolvedSurface, [0.0; 3])?;
+    if let Some(existing) = existing {
+        model.transform = existing.transform;
+        model.open_polyline = existing.open_polyline;
+        model.revolution_angle_deg = existing.revolution_angle_deg;
+    }
+    if let Some(angle_deg) = angle_deg {
+        model = model.with_revolution_angle(angle_deg)?;
+    }
+    let kernel = Kernel::from_environment()?;
+    if !model.create_shape(&kernel)?.is_valid()? {
+        return Err("revolved profile produced invalid geometry; project was not changed".into());
+    }
+    save_model(path, model)?;
+    inspect(path)
+}
+
+fn convert_revolved_bezier_surface(
+    file: &str,
+    angle_deg: Option<f64>,
+) -> Result<(), Box<dyn Error>> {
+    let path = Path::new(file);
+    let source = load_model(path)?;
+    if source.kind != PrimitiveKind::BezierCurve {
+        return Err("choose a cubic Bezier curve before revolving it into a surface".into());
+    }
+    let mut surface = PrimitiveModel::new(PrimitiveKind::RevolvedBezierSurface, [0.0; 3])?;
+    surface.open_polyline = source.open_polyline;
+    surface.transform = source.transform;
+    if let Some(angle_deg) = angle_deg {
+        surface = surface.with_revolution_angle(angle_deg)?;
+    }
+    let kernel = Kernel::from_environment()?;
+    if !surface.create_shape(&kernel)?.is_valid()? {
+        return Err(
+            "revolved Bezier profile produced invalid geometry; project was not changed".into(),
+        );
+    }
+    save_model(path, surface)?;
     inspect(path)
 }
 
@@ -2083,19 +3051,19 @@ fn mirror_project(file: &str, plane: &str, state: &str) -> Result<(), Box<dyn Er
     inspect(path)
 }
 
-fn set_surface_direction_project(file: &str, direction: [f64; 3]) -> Result<(), Box<dyn Error>> {
+fn set_extrusion_direction_project(file: &str, direction: [f64; 3]) -> Result<(), Box<dyn Error>> {
     let path = Path::new(file);
     let mut model = load_model(path)?;
     if !model.kind.uses_vector_extrusion() {
         return Err(
-            "extrusion direction can only be set on a line, polyline, or arc surface".into(),
+            "extrusion direction can only be set on a surface or extruded solid feature".into(),
         );
     }
     model.extrusion_direction = validate_extrusion_direction(direction)?;
     let kernel = Kernel::from_environment()?;
     if !model.create_shape(&kernel)?.is_valid()? {
         return Err(
-            "surface extrusion direction produced invalid geometry; project was not changed".into(),
+            "extrusion direction produced invalid geometry; project was not changed".into(),
         );
     }
     save_model(path, model)?;
@@ -2196,7 +3164,7 @@ fn convert_arc_surface(file: &str, height_mm: f64) -> Result<(), Box<dyn Error>>
     inspect(path)
 }
 
-fn convert_revolved_surface(file: &str) -> Result<(), Box<dyn Error>> {
+fn convert_revolved_surface(file: &str, angle_deg: Option<f64>) -> Result<(), Box<dyn Error>> {
     let path = Path::new(file);
     let source = load_model(path)?;
     if source.kind != PrimitiveKind::OpenPolylineCurve {
@@ -2205,6 +3173,9 @@ fn convert_revolved_surface(file: &str) -> Result<(), Box<dyn Error>> {
     let mut surface = PrimitiveModel::new(PrimitiveKind::RevolvedSurface, [0.0; 3])?;
     surface.open_polyline = source.open_polyline;
     surface.transform = source.transform;
+    if let Some(angle_deg) = angle_deg {
+        surface = surface.with_revolution_angle(angle_deg)?;
+    }
     let kernel = Kernel::from_environment()?;
     if !surface.create_shape(&kernel)?.is_valid()? {
         return Err(
@@ -2452,12 +3423,59 @@ fn run() -> Result<(), Box<dyn Error>> {
             convert_open_curve_surface(file, PrimitiveKind::OpenPolylineSurface, height.parse()?)
         }
         [command, action, file]
+            if command == "bezier-curve" && matches!(action.as_str(), "new" | "edit") =>
+        {
+            create_or_edit_bezier(PrimitiveKind::BezierCurve, action, file, 0.0)
+        }
+        [command, action, file, height]
+            if command == "bezier-surface" && matches!(action.as_str(), "new" | "edit") =>
+        {
+            create_or_edit_bezier(PrimitiveKind::BezierSurface, action, file, height.parse()?)
+        }
+        [command, action, file, height]
+            if command == "bezier-surface" && action == "from-curve" =>
+        {
+            convert_bezier_surface(file, height.parse()?)
+        }
+        [command, action, file]
+            if command == "bezier-revolved-surface"
+                && matches!(action.as_str(), "new" | "edit") =>
+        {
+            create_or_edit_revolved_bezier(action, file, None)
+        }
+        [command, action, file, angle]
+            if command == "bezier-revolved-surface"
+                && matches!(action.as_str(), "new" | "edit") =>
+        {
+            create_or_edit_revolved_bezier(action, file, Some(angle.parse()?))
+        }
+        [command, action, file]
+            if command == "bezier-revolved-surface" && action == "from-curve" =>
+        {
+            convert_revolved_bezier_surface(file, None)
+        }
+        [command, action, file, angle]
+            if command == "bezier-revolved-surface" && action == "from-curve" =>
+        {
+            convert_revolved_bezier_surface(file, Some(angle.parse()?))
+        }
+        [command, action, file]
             if command == "revolved-surface" && matches!(action.as_str(), "new" | "edit") =>
         {
-            create_or_edit(PrimitiveKind::RevolvedSurface, action, file, [0.0; 3])
+            create_or_edit_revolved_surface(action, file, None)
+        }
+        [command, action, file, angle]
+            if command == "revolved-surface" && matches!(action.as_str(), "new" | "edit") =>
+        {
+            create_or_edit_revolved_surface(action, file, Some(angle.parse()?))
         }
         [command, action, file] if command == "revolved-surface" && action == "from-curve" => {
-            convert_revolved_surface(file)
+            convert_revolved_surface(file, None)
+        }
+        [command, action, file, angle]
+            if command == "revolved-surface" && action == "from-curve" =>
+        {
+            convert_revolved_surface(file, Some(angle.parse()?))
         }
         [command, action, file]
             if command == "polyline-curve" && matches!(action.as_str(), "new" | "edit") =>
@@ -2626,9 +3644,12 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
         [command, file, plane, state] if command == "mirror" => mirror_project(file, plane, state),
         [command, file, direction_x, direction_y, direction_z]
-            if command == "surface-direction" =>
+            if matches!(
+                command.as_str(),
+                "surface-direction" | "extrusion-direction"
+            ) =>
         {
-            set_surface_direction_project(
+            set_extrusion_direction_project(
                 file,
                 [
                     direction_x.parse()?,
@@ -2718,9 +3739,9 @@ fn print_help() {
         "\nEllipse profile commands:\n  openjewelcad ellipse-curve new <file> <radius_x_mm> <radius_y_mm>\n  openjewelcad planar-ellipse new <file> <radius_x_mm> <radius_y_mm>\n  openjewelcad planar-ellipse from-curve <file>\n  openjewelcad extruded-ellipse new <file> <radius_x_mm> <radius_y_mm> <height_mm>\n  openjewelcad extruded-ellipse from-profile <file> <height_mm>"
     );
     println!(
-        "\nOpen curve commands:\n  openjewelcad line-curve new <file> <start_x_mm> <start_y_mm> <end_x_mm> <end_y_mm>\n  openjewelcad line-surface new <file> <height_mm>\n  openjewelcad line-surface from-curve <file> <height_mm>\n  openjewelcad open-polyline-curve new <file>\n  openjewelcad open-polyline-surface new <file> <height_mm>\n  openjewelcad open-polyline-surface from-curve <file> <height_mm>\n  openjewelcad revolved-surface new <file>\n  openjewelcad revolved-surface from-curve <file>\n  openjewelcad arc-curve new <file> <radius_mm> <start_angle_deg> <sweep_angle_deg>\n  openjewelcad arc-surface new <file> <radius_mm> <start_angle_deg> <sweep_angle_deg> <height_mm>\n  openjewelcad arc-surface from-curve <file> <height_mm>\n  openjewelcad open-curve-point <file> <index> <x_mm> <y_mm>\n  openjewelcad open-curve-add <file>\n  openjewelcad open-curve-remove <file> <index>\n  openjewelcad curve-reverse <file>  (line, open polyline, or closed polyline)\n  openjewelcad curve-close <file>  (open polyline curve)\n  Arc start is measured counter-clockwise from +X; sweep must be between 0° and 360°."
+        "\nOpen curve commands:\n  openjewelcad line-curve new <file> <start_x_mm> <start_y_mm> <end_x_mm> <end_y_mm>\n  openjewelcad line-surface new <file> <height_mm>\n  openjewelcad line-surface from-curve <file> <height_mm>\n  openjewelcad open-polyline-curve new <file>\n  openjewelcad open-polyline-surface new <file> <height_mm>\n  openjewelcad open-polyline-surface from-curve <file> <height_mm>\n  openjewelcad bezier-curve new|edit <file>\n  openjewelcad bezier-surface new|edit <file> <height_mm>\n  openjewelcad bezier-surface from-curve <file> <height_mm>\n  openjewelcad revolved-surface new|edit <file> [angle_deg]\n  openjewelcad revolved-surface from-curve <file> [angle_deg]\n  openjewelcad bezier-revolved-surface new|edit <file> [angle_deg]\n  openjewelcad bezier-revolved-surface from-curve <file> [angle_deg]\n  openjewelcad arc-curve new <file> <radius_mm> <start_angle_deg> <sweep_angle_deg>\n  openjewelcad arc-surface new <file> <radius_mm> <start_angle_deg> <sweep_angle_deg> <height_mm>\n  openjewelcad arc-surface from-curve <file> <height_mm>\n  openjewelcad open-curve-point <file> <index> <x_mm> <y_mm>\n  openjewelcad open-curve-add <file>\n  openjewelcad open-curve-remove <file> <index>\n  openjewelcad curve-reverse <file>  (line, open polyline, or closed polyline)\n  openjewelcad curve-close <file>  (open polyline curve)\n  A cubic Bezier has four editable control points; points 1 and 4 are endpoints.\n  Arc start is measured counter-clockwise from +X; sweep must be between 0° and 360°."
     );
-    println!("\nTransform commands:\n  openjewelcad mirror <file> <YZ|XZ|XY> <on|off>\n  openjewelcad surface-direction <file> <direction_x> <direction_y> <direction_z>");
+    println!("\nTransform commands:\n  openjewelcad mirror <file> <YZ|XZ|XY> <on|off>\n  openjewelcad extrusion-direction <file> <direction_x> <direction_y> <direction_z> (surface-direction alias)");
 }
 
 fn export_project(
@@ -2745,6 +3766,20 @@ fn inspect(path: &Path) -> Result<(), Box<dyn Error>> {
     let shape = model.create_shape(&kernel)?;
     println!("Project: {}", path.display());
     println!("Feature: {}", model.kind.display_name());
+    if model.kind.uses_vector_extrusion() {
+        println!(
+            "Extrusion direction: {:.3}, {:.3}, {:.3} (XYZ)",
+            model.extrusion_direction[0],
+            model.extrusion_direction[1],
+            model.extrusion_direction[2]
+        );
+    }
+    if matches!(
+        model.kind,
+        PrimitiveKind::RevolvedSurface | PrimitiveKind::RevolvedBezierSurface
+    ) {
+        println!("Revolution angle: {:.3}°", model.revolution_angle_deg);
+    }
     for (index, label) in model.kind.parameter_labels().iter().enumerate() {
         println!("{label}: {:.3} mm", model.parameters_mm[index].as_mm());
     }
@@ -2766,8 +3801,17 @@ fn inspect(path: &Path) -> Result<(), Box<dyn Error>> {
     if let Some(open_polyline) = model.open_polyline {
         for (index, point) in open_polyline.points().iter().enumerate() {
             println!(
-                "Open curve point {index}: {:.3}, {:.3} mm",
-                point[0], point[1]
+                "{} {index}: {:.3}, {:.3} mm",
+                if matches!(
+                    model.kind,
+                    PrimitiveKind::BezierCurve | PrimitiveKind::BezierSurface
+                ) {
+                    "Bezier control point"
+                } else {
+                    "Open curve point"
+                },
+                point[0],
+                point[1]
             );
         }
     }
@@ -2940,6 +3984,125 @@ mod tests {
     use super::*;
 
     #[test]
+    fn scene_projects_round_trip_empty_and_multiple_objects() {
+        let mut scene = SceneDocument::new();
+        assert_eq!(
+            SceneDocument::parse(&scene.serialize().unwrap()).unwrap(),
+            scene
+        );
+
+        let first = PrimitiveModel::new(PrimitiveKind::Box, [2.0, 3.0, 4.0]).unwrap();
+        let second = PrimitiveModel::new(PrimitiveKind::Sphere, [1.5, 0.0, 0.0]).unwrap();
+        let first_id = scene.add_model(first).unwrap();
+        scene.layers.push(SceneLayerData {
+            id: 2,
+            name: "Stones".into(),
+            color_rgb: [88, 172, 222],
+            visible: false,
+            locked: true,
+        });
+        scene.next_layer_id = 3;
+        scene.active_layer_id = 2;
+        let second_id = scene.add_model_to_layer(second, 2).unwrap();
+        assert_eq!((first_id, second_id), (1, 2));
+        scene.objects[0].visible = false;
+        scene.objects[0].locked = true;
+        scene.objects[0].name = SceneObjectName::new("Center stone").unwrap();
+        let reopened = SceneDocument::parse(&scene.serialize().unwrap()).unwrap();
+        assert_eq!(reopened, scene);
+        assert_eq!(reopened.active_layer_id, 2);
+        assert_eq!(reopened.objects[1].layer_id, 2);
+        assert!(!reopened.objects[0].visible);
+        assert!(reopened.objects[0].locked);
+        assert_eq!(reopened.objects[0].name.as_str(), "Center stone");
+        assert_eq!(reopened.objects[1].name.as_str(), "Sphere 2");
+        assert!(reopened.objects[1].visible);
+        assert!(!reopened.objects[1].locked);
+        assert!(!reopened.layers[1].visible);
+        assert!(reopened.layers[1].locked);
+
+        assert!(scene.remove_object(first_id));
+        let third_id = scene.add_model(first).unwrap();
+        assert_eq!(third_id, 3, "deleted IDs are not reused");
+    }
+
+    #[test]
+    fn scene_projects_migrate_versions_22_through_27_to_locked_object_format() {
+        let model = PrimitiveModel::new(PrimitiveKind::Box, [2.0, 3.0, 4.0]).unwrap();
+        let legacy_v22 = format!(
+            "OPENJEWELCAD_PROJECT=22\nscene_object_count=1\nnext_object_id=2\nobject_0_id=1\nobject_0_model_hex={}\n",
+            hex_encode(model.serialize().as_bytes())
+        );
+        let migrated_v22 = SceneDocument::parse(&legacy_v22).unwrap();
+        assert_eq!(migrated_v22.layers, vec![SceneLayerData::default_layer()]);
+        assert_eq!(migrated_v22.objects[0].layer_id, DEFAULT_SCENE_LAYER_ID);
+        assert_eq!(migrated_v22.objects[0].name.as_str(), "Box 1");
+        assert_eq!(migrated_v22.objects[0].group_id, None);
+        assert_eq!(migrated_v22.next_group_id, 1);
+
+        let source_v28 = SceneDocument::from_single(model).serialize().unwrap();
+        let source_v27 = source_v28
+            .replace("OPENJEWELCAD_PROJECT=28", "OPENJEWELCAD_PROJECT=27")
+            .replace("object_0_locked=false\n", "");
+        let migrated_v27 = SceneDocument::parse(&source_v27).unwrap();
+        assert_eq!(migrated_v27.objects[0].name.as_str(), "Box 1");
+        assert_eq!(migrated_v27.objects[0].group_id, None);
+        assert!(!migrated_v27.objects[0].locked);
+
+        let source_v26 = source_v27
+            .replace("OPENJEWELCAD_PROJECT=27", "OPENJEWELCAD_PROJECT=26")
+            .replace("next_group_id=1\n", "")
+            .replace("object_0_group_id=0\n", "");
+        let migrated_v26 = SceneDocument::parse(&source_v26).unwrap();
+        assert_eq!(migrated_v26.objects[0].name.as_str(), "Box 1");
+        assert_eq!(migrated_v26.objects[0].group_id, None);
+        assert_eq!(migrated_v26.next_group_id, 1);
+
+        let source_v25 = source_v26
+            .replace("OPENJEWELCAD_PROJECT=26", "OPENJEWELCAD_PROJECT=25")
+            .replace(
+                &format!(
+                    "object_0_name_hex={}\n",
+                    hex_encode(
+                        SceneObjectName::generated(1, model.kind)
+                            .as_str()
+                            .as_bytes()
+                    )
+                ),
+                "",
+            );
+        let migrated_v25 = SceneDocument::parse(&source_v25).unwrap();
+        assert_eq!(migrated_v25.objects[0].name.as_str(), "Box 1");
+        assert_eq!(migrated_v25.objects[0].group_id, None);
+
+        let source_v24 = source_v25
+            .replace("OPENJEWELCAD_PROJECT=25", "OPENJEWELCAD_PROJECT=24")
+            .replace("object_0_visible=true\n", "");
+        let migrated_v24 = SceneDocument::parse(&source_v24).unwrap();
+        assert!(migrated_v24.objects[0].visible);
+        assert_eq!(migrated_v24.objects[0].name.as_str(), "Box 1");
+
+        let source_v23 = source_v24
+            .replace("OPENJEWELCAD_PROJECT=24", "OPENJEWELCAD_PROJECT=23")
+            .replace("active_layer_id=1\n", "");
+        let migrated_v23 = SceneDocument::parse(&source_v23).unwrap();
+        assert_eq!(migrated_v23.active_layer_id, DEFAULT_SCENE_LAYER_ID);
+        assert_eq!(migrated_v23.objects[0].layer_id, DEFAULT_SCENE_LAYER_ID);
+        assert!(migrated_v23.objects[0].visible);
+        assert_eq!(migrated_v23.objects[0].name.as_str(), "Box 1");
+        assert_eq!(migrated_v23.objects[0].group_id, None);
+    }
+
+    #[test]
+    fn legacy_single_object_project_loads_as_a_scene_object() {
+        let model = PrimitiveModel::new(PrimitiveKind::Box, [2.0, 3.0, 4.0]).unwrap();
+        let scene = SceneDocument::from_single(PrimitiveModel::parse(&model.serialize()).unwrap());
+        assert_eq!(scene.objects.len(), 1);
+        assert_eq!(scene.objects[0].id, 1);
+        assert_eq!(scene.objects[0].model, model);
+    }
+
+    #[test]
     fn profile_constructors_create_valid_editable_closed_curves() {
         let rectangle = rectangle_profile(12.0, 8.0).unwrap();
         assert_eq!(rectangle.points().len(), 4);
@@ -2992,7 +4155,7 @@ mod tests {
         assert!(PrimitiveModel::new(PrimitiveKind::TruncatedCone, [2.0, 2.0, 5.0]).is_err());
         assert!(PrimitiveModel::new(PrimitiveKind::Pipe, [2.0, 2.0, 5.0]).is_err());
         assert!(PrimitiveModel::new(PrimitiveKind::RoundBrilliant, [6.0, 3.6, 6.0]).is_err());
-        assert!(PrimitiveModel::parse("OPENJEWELCAD_PROJECT=17\n").is_err());
+        assert!(PrimitiveModel::parse("OPENJEWELCAD_PROJECT=21\n").is_err());
         assert!(PrimitiveModel::parse(
             "OPENJEWELCAD_PROJECT=1\nfeature_type=sphere\nradius_mm=2\nextra=1\n"
         )
@@ -3022,7 +4185,7 @@ mod tests {
     }
 
     #[test]
-    fn boolean_features_round_trip_in_project_version_seventeen() {
+    fn boolean_features_round_trip_in_current_project_version_twenty_one() {
         let tool_transform = TransformParams {
             translation_mm: [5.0, 5.0, 1.0],
             rotation_deg: [0.0, 0.0, 15.0],
@@ -3040,10 +4203,10 @@ mod tests {
             .unwrap()
             .with_boolean(Some(boolean));
         let serialized = model.serialize();
-        assert!(serialized.starts_with("OPENJEWELCAD_PROJECT=17\n"));
+        assert!(serialized.starts_with("OPENJEWELCAD_PROJECT=21\n"));
         assert_eq!(PrimitiveModel::parse(&serialized).unwrap(), model);
         let legacy = serialized
-            .replacen("OPENJEWELCAD_PROJECT=17", "OPENJEWELCAD_PROJECT=3", 1)
+            .replacen("OPENJEWELCAD_PROJECT=21", "OPENJEWELCAD_PROJECT=3", 1)
             .replace("tool_mirror_x=true\n", "tool_mirror_x=false\n");
         let legacy_model = PrimitiveModel::parse(&legacy).unwrap();
         assert_eq!(
@@ -3062,7 +4225,7 @@ mod tests {
         let legacy =
             model
                 .serialize()
-                .replacen("OPENJEWELCAD_PROJECT=17", "OPENJEWELCAD_PROJECT=3", 1);
+                .replacen("OPENJEWELCAD_PROJECT=21", "OPENJEWELCAD_PROJECT=3", 1);
         let loaded = PrimitiveModel::parse(&legacy).unwrap();
         assert_eq!(loaded.kind, model.kind);
         assert_eq!(loaded.values(), model.values());
@@ -3070,7 +4233,17 @@ mod tests {
     }
 
     #[test]
-    fn linear_and_polar_patterns_round_trip_in_project_version_seventeen() {
+    fn version_eighteen_projects_remain_readable_after_bezier_upgrade() {
+        let model = PrimitiveModel::new(PrimitiveKind::Box, [2.0, 3.0, 4.0]).unwrap();
+        let legacy =
+            model
+                .serialize()
+                .replacen("OPENJEWELCAD_PROJECT=21", "OPENJEWELCAD_PROJECT=18", 1);
+        assert_eq!(PrimitiveModel::parse(&legacy).unwrap(), model);
+    }
+
+    #[test]
+    fn linear_and_polar_patterns_round_trip_in_current_project_version_twenty_one() {
         let base = PrimitiveModel::new(PrimitiveKind::RoundBrilliant, [6.0, 3.6, 3.3]).unwrap();
         for pattern in [
             PatternFeature::linear(5, [0.0, 8.0, 0.0]).unwrap(),
@@ -3078,10 +4251,10 @@ mod tests {
         ] {
             let model = base.with_pattern(Some(pattern));
             let saved = model.serialize();
-            assert!(saved.starts_with("OPENJEWELCAD_PROJECT=17\n"));
+            assert!(saved.starts_with("OPENJEWELCAD_PROJECT=21\n"));
             assert_eq!(PrimitiveModel::parse(&saved).unwrap(), model);
             let version_five =
-                saved.replacen("OPENJEWELCAD_PROJECT=17", "OPENJEWELCAD_PROJECT=5", 1);
+                saved.replacen("OPENJEWELCAD_PROJECT=21", "OPENJEWELCAD_PROJECT=5", 1);
             assert_eq!(PrimitiveModel::parse(&version_five).unwrap(), model);
         }
         assert!(PatternFeature::linear(1, [1.0, 0.0, 0.0]).is_err());
@@ -3107,7 +4280,7 @@ mod tests {
         let serialized = model.serialize();
         assert_eq!(PrimitiveModel::parse(&serialized).unwrap(), model);
         let version_five =
-            serialized.replacen("OPENJEWELCAD_PROJECT=17", "OPENJEWELCAD_PROJECT=5", 1);
+            serialized.replacen("OPENJEWELCAD_PROJECT=21", "OPENJEWELCAD_PROJECT=5", 1);
         assert_eq!(PrimitiveModel::parse(&version_five).unwrap(), model);
         assert!(
             PolygonProfile::from_points(&[[0.0, 0.0], [2.0, 2.0], [0.0, 2.0], [2.0, 0.0],])
@@ -3151,12 +4324,12 @@ mod tests {
         let version_five =
             curve
                 .serialize()
-                .replacen("OPENJEWELCAD_PROJECT=17", "OPENJEWELCAD_PROJECT=5", 1);
+                .replacen("OPENJEWELCAD_PROJECT=21", "OPENJEWELCAD_PROJECT=5", 1);
         assert!(PrimitiveModel::parse(&version_five).is_err());
         let version_six =
             curve
                 .serialize()
-                .replacen("OPENJEWELCAD_PROJECT=17", "OPENJEWELCAD_PROJECT=6", 1);
+                .replacen("OPENJEWELCAD_PROJECT=21", "OPENJEWELCAD_PROJECT=6", 1);
         assert_eq!(PrimitiveModel::parse(&version_six).unwrap(), curve);
         let curve_shape = curve.create_shape(&kernel).unwrap();
         assert!(curve_shape.is_valid().unwrap());
@@ -3219,12 +4392,12 @@ mod tests {
         let version_seven =
             curve
                 .serialize()
-                .replacen("OPENJEWELCAD_PROJECT=17", "OPENJEWELCAD_PROJECT=7", 1);
+                .replacen("OPENJEWELCAD_PROJECT=21", "OPENJEWELCAD_PROJECT=7", 1);
         assert_eq!(PrimitiveModel::parse(&version_seven).unwrap(), curve);
         let version_six =
             curve
                 .serialize()
-                .replacen("OPENJEWELCAD_PROJECT=17", "OPENJEWELCAD_PROJECT=6", 1);
+                .replacen("OPENJEWELCAD_PROJECT=21", "OPENJEWELCAD_PROJECT=6", 1);
         assert!(PrimitiveModel::parse(&version_six).is_err());
     }
 
@@ -3267,7 +4440,7 @@ mod tests {
         let version_seven =
             curve
                 .serialize()
-                .replacen("OPENJEWELCAD_PROJECT=17", "OPENJEWELCAD_PROJECT=7", 1);
+                .replacen("OPENJEWELCAD_PROJECT=21", "OPENJEWELCAD_PROJECT=7", 1);
         assert!(PrimitiveModel::parse(&version_seven).is_err());
     }
 
@@ -3280,13 +4453,13 @@ mod tests {
             .with_arc(Some(arc_feature))
             .unwrap();
         let serialized = model.serialize();
-        assert!(serialized.starts_with("OPENJEWELCAD_PROJECT=17\n"));
+        assert!(serialized.starts_with("OPENJEWELCAD_PROJECT=21\n"));
         assert_eq!(PrimitiveModel::parse(&serialized).unwrap(), model);
         let version_nine =
-            serialized.replacen("OPENJEWELCAD_PROJECT=17", "OPENJEWELCAD_PROJECT=9", 1);
+            serialized.replacen("OPENJEWELCAD_PROJECT=21", "OPENJEWELCAD_PROJECT=9", 1);
         assert_eq!(PrimitiveModel::parse(&version_nine).unwrap(), model);
         let version_eight =
-            serialized.replacen("OPENJEWELCAD_PROJECT=17", "OPENJEWELCAD_PROJECT=8", 1);
+            serialized.replacen("OPENJEWELCAD_PROJECT=21", "OPENJEWELCAD_PROJECT=8", 1);
         assert!(PrimitiveModel::parse(&version_eight).is_err());
         assert!(ArcFeature::new(0.0, 0.0).is_err());
         assert!(ArcFeature::new(0.0, 360.0).is_err());
@@ -3309,13 +4482,13 @@ mod tests {
             .with_line(Some(line_feature))
             .unwrap();
         let serialized = model.serialize();
-        assert!(serialized.starts_with("OPENJEWELCAD_PROJECT=17\n"));
+        assert!(serialized.starts_with("OPENJEWELCAD_PROJECT=21\n"));
         assert_eq!(PrimitiveModel::parse(&serialized).unwrap(), model);
         let version_nine =
-            serialized.replacen("OPENJEWELCAD_PROJECT=17", "OPENJEWELCAD_PROJECT=9", 1);
+            serialized.replacen("OPENJEWELCAD_PROJECT=21", "OPENJEWELCAD_PROJECT=9", 1);
         assert!(PrimitiveModel::parse(&version_nine).is_err());
         let version_ten =
-            serialized.replacen("OPENJEWELCAD_PROJECT=17", "OPENJEWELCAD_PROJECT=10", 1);
+            serialized.replacen("OPENJEWELCAD_PROJECT=21", "OPENJEWELCAD_PROJECT=10", 1);
         assert_eq!(PrimitiveModel::parse(&version_ten).unwrap(), model);
         assert!(LineFeature::new([1.0, 1.0], [1.0, 1.0]).is_err());
 
@@ -3349,13 +4522,13 @@ mod tests {
             .with_open_polyline(Some(changed))
             .unwrap();
         let serialized = model.serialize();
-        assert!(serialized.starts_with("OPENJEWELCAD_PROJECT=17\n"));
+        assert!(serialized.starts_with("OPENJEWELCAD_PROJECT=21\n"));
         assert_eq!(PrimitiveModel::parse(&serialized).unwrap(), model);
         let version_eleven =
-            serialized.replacen("OPENJEWELCAD_PROJECT=17", "OPENJEWELCAD_PROJECT=11", 1);
+            serialized.replacen("OPENJEWELCAD_PROJECT=21", "OPENJEWELCAD_PROJECT=11", 1);
         assert_eq!(PrimitiveModel::parse(&version_eleven).unwrap(), model);
         let version_ten =
-            serialized.replacen("OPENJEWELCAD_PROJECT=17", "OPENJEWELCAD_PROJECT=10", 1);
+            serialized.replacen("OPENJEWELCAD_PROJECT=21", "OPENJEWELCAD_PROJECT=10", 1);
         assert!(PrimitiveModel::parse(&version_ten).is_err());
 
         let shape = model.create_shape(&kernel).unwrap();
@@ -3457,13 +4630,13 @@ mod tests {
             .with_profile(profile)
             .unwrap();
         let serialized = model.serialize();
-        assert!(serialized.starts_with("OPENJEWELCAD_PROJECT=17\n"));
+        assert!(serialized.starts_with("OPENJEWELCAD_PROJECT=21\n"));
         assert_eq!(PrimitiveModel::parse(&serialized).unwrap(), model);
         let version_twelve =
-            serialized.replacen("OPENJEWELCAD_PROJECT=17", "OPENJEWELCAD_PROJECT=12", 1);
+            serialized.replacen("OPENJEWELCAD_PROJECT=21", "OPENJEWELCAD_PROJECT=12", 1);
         assert_eq!(PrimitiveModel::parse(&version_twelve).unwrap(), model);
         let version_eleven =
-            serialized.replacen("OPENJEWELCAD_PROJECT=17", "OPENJEWELCAD_PROJECT=11", 1);
+            serialized.replacen("OPENJEWELCAD_PROJECT=21", "OPENJEWELCAD_PROJECT=11", 1);
         assert!(PrimitiveModel::parse(&version_eleven).is_err());
 
         let shape = model.create_shape(&kernel).unwrap();
@@ -3500,13 +4673,13 @@ mod tests {
             (polyline_surface, 40.0 * std::f64::consts::SQRT_2),
         ] {
             let serialized = model.serialize();
-            assert!(serialized.starts_with("OPENJEWELCAD_PROJECT=17\n"));
+            assert!(serialized.starts_with("OPENJEWELCAD_PROJECT=21\n"));
             assert_eq!(PrimitiveModel::parse(&serialized).unwrap(), model);
             let version_thirteen =
-                serialized.replacen("OPENJEWELCAD_PROJECT=17", "OPENJEWELCAD_PROJECT=13", 1);
+                serialized.replacen("OPENJEWELCAD_PROJECT=21", "OPENJEWELCAD_PROJECT=13", 1);
             assert_eq!(PrimitiveModel::parse(&version_thirteen).unwrap(), model);
             let version_twelve =
-                serialized.replacen("OPENJEWELCAD_PROJECT=17", "OPENJEWELCAD_PROJECT=12", 1);
+                serialized.replacen("OPENJEWELCAD_PROJECT=21", "OPENJEWELCAD_PROJECT=12", 1);
             assert!(PrimitiveModel::parse(&version_twelve).is_err());
             let shape = model.create_shape(&kernel).unwrap();
             assert!(shape.is_valid().unwrap());
@@ -3528,7 +4701,7 @@ mod tests {
             .with_line(Some(line))
             .unwrap()
             .serialize()
-            .replace("OPENJEWELCAD_PROJECT=17", "OPENJEWELCAD_PROJECT=16")
+            .replace("OPENJEWELCAD_PROJECT=21", "OPENJEWELCAD_PROJECT=16")
             .lines()
             .filter(|line| !line.starts_with("extrusion_direction_"))
             .collect::<Vec<_>>()
@@ -3540,7 +4713,7 @@ mod tests {
             [0.0, 0.0, 1.0]
         );
         let downgraded_custom =
-            serialized.replacen("OPENJEWELCAD_PROJECT=17", "OPENJEWELCAD_PROJECT=16", 1);
+            serialized.replacen("OPENJEWELCAD_PROJECT=21", "OPENJEWELCAD_PROJECT=16", 1);
         assert!(PrimitiveModel::parse(&downgraded_custom).is_err());
         let shape = directed.create_shape(&kernel).unwrap();
         assert!(shape.is_valid().unwrap());
@@ -3556,6 +4729,85 @@ mod tests {
     }
 
     #[test]
+    fn closed_profiles_extrude_along_arbitrary_3d_directions_and_migrate_projects() {
+        let kernel = Kernel::from_environment().unwrap();
+        let direction = [0.0, 3.0, 4.0];
+        let rectangle =
+            PolygonProfile::from_points(&[[0.0, 0.0], [4.0, 0.0], [4.0, 3.0], [0.0, 3.0]]).unwrap();
+        let polygon = PrimitiveModel::new(PrimitiveKind::ExtrudedPolygon, [5.0, 0.0, 0.0])
+            .unwrap()
+            .with_profile(rectangle)
+            .unwrap()
+            .with_extrusion_direction(direction)
+            .unwrap();
+        let circle = PrimitiveModel::new(PrimitiveKind::ExtrudedCircle, [2.0, 5.0, 0.0])
+            .unwrap()
+            .with_extrusion_direction(direction)
+            .unwrap();
+        let ellipse = PrimitiveModel::new(PrimitiveKind::ExtrudedEllipse, [4.0, 2.0, 5.0])
+            .unwrap()
+            .with_extrusion_direction(direction)
+            .unwrap();
+
+        for (model, volume, expected_bounds) in [
+            (polygon, 48.0, [0.0, 0.0, 0.0, 4.0, 6.0, 4.0]),
+            (
+                circle,
+                16.0 * std::f64::consts::PI,
+                [-2.0, -2.0, 0.0, 2.0, 5.0, 4.0],
+            ),
+            (
+                ellipse,
+                32.0 * std::f64::consts::PI,
+                [-4.0, -2.0, 0.0, 4.0, 5.0, 4.0],
+            ),
+        ] {
+            let serialized = model.serialize();
+            assert!(serialized.starts_with("OPENJEWELCAD_PROJECT=21\n"));
+            assert_eq!(PrimitiveModel::parse(&serialized).unwrap(), model);
+            let shape = model.create_shape(&kernel).unwrap();
+            assert!(shape.is_valid().unwrap());
+            assert!((shape.volume_mm3().unwrap() - volume).abs() < volume.abs().max(1.0) * 1e-6);
+            for (actual, expected) in shape.bounds_mm().unwrap().into_iter().zip(expected_bounds) {
+                assert!((actual - expected).abs() < 1e-4);
+            }
+        }
+
+        let legacy_circle = PrimitiveModel::new(PrimitiveKind::ExtrudedCircle, [2.0, 5.0, 0.0])
+            .unwrap()
+            .serialize()
+            .replace("OPENJEWELCAD_PROJECT=21", "OPENJEWELCAD_PROJECT=17")
+            .lines()
+            .filter(|line| !line.starts_with("extrusion_direction_"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let loaded_legacy = PrimitiveModel::parse(&legacy_circle).unwrap();
+        assert_eq!(loaded_legacy.kind, PrimitiveKind::ExtrudedCircle);
+        assert_eq!(loaded_legacy.extrusion_direction, [0.0, 0.0, 1.0]);
+
+        let custom_from_old_version =
+            PrimitiveModel::new(PrimitiveKind::ExtrudedCircle, [2.0, 5.0, 0.0])
+                .unwrap()
+                .with_extrusion_direction(direction)
+                .unwrap()
+                .serialize()
+                .replace("OPENJEWELCAD_PROJECT=21", "OPENJEWELCAD_PROJECT=17");
+        assert!(PrimitiveModel::parse(&custom_from_old_version).is_err());
+        assert!(
+            PrimitiveModel::new(PrimitiveKind::ExtrudedCircle, [2.0, 5.0, 0.0])
+                .unwrap()
+                .with_extrusion_direction([0.0; 3])
+                .is_err()
+        );
+        assert!(
+            PrimitiveModel::new(PrimitiveKind::ExtrudedCircle, [2.0, 5.0, 0.0])
+                .unwrap()
+                .with_extrusion_direction([1.0, 0.0, 0.0])
+                .is_err()
+        );
+    }
+
+    #[test]
     fn arc_surface_round_trips_and_measures_the_exact_extruded_arc() {
         let kernel = Kernel::from_environment().unwrap();
         let model = PrimitiveModel::new(PrimitiveKind::ArcSurface, [2.0, 3.0, 0.0])
@@ -3563,13 +4815,13 @@ mod tests {
             .with_arc(Some(ArcFeature::new(0.0, 90.0).unwrap()))
             .unwrap();
         let serialized = model.serialize();
-        assert!(serialized.starts_with("OPENJEWELCAD_PROJECT=17\n"));
+        assert!(serialized.starts_with("OPENJEWELCAD_PROJECT=21\n"));
         assert_eq!(PrimitiveModel::parse(&serialized).unwrap(), model);
         let version_fourteen =
-            serialized.replacen("OPENJEWELCAD_PROJECT=17", "OPENJEWELCAD_PROJECT=14", 1);
+            serialized.replacen("OPENJEWELCAD_PROJECT=21", "OPENJEWELCAD_PROJECT=14", 1);
         assert_eq!(PrimitiveModel::parse(&version_fourteen).unwrap(), model);
         let version_thirteen =
-            serialized.replacen("OPENJEWELCAD_PROJECT=17", "OPENJEWELCAD_PROJECT=13", 1);
+            serialized.replacen("OPENJEWELCAD_PROJECT=21", "OPENJEWELCAD_PROJECT=13", 1);
         assert!(PrimitiveModel::parse(&version_thirteen).is_err());
 
         let shape = model.create_shape(&kernel).unwrap();
@@ -3595,10 +4847,10 @@ mod tests {
             &[[5.0, -2.0], [5.0, 2.0]]
         );
         let serialized = model.serialize();
-        assert!(serialized.starts_with("OPENJEWELCAD_PROJECT=17\n"));
+        assert!(serialized.starts_with("OPENJEWELCAD_PROJECT=21\n"));
         assert_eq!(PrimitiveModel::parse(&serialized).unwrap(), model);
         let version_fourteen =
-            serialized.replacen("OPENJEWELCAD_PROJECT=17", "OPENJEWELCAD_PROJECT=14", 1);
+            serialized.replacen("OPENJEWELCAD_PROJECT=21", "OPENJEWELCAD_PROJECT=14", 1);
         assert!(PrimitiveModel::parse(&version_fourteen).is_err());
 
         let shape = model.create_shape(&kernel).unwrap();
@@ -3613,6 +4865,60 @@ mod tests {
             assert!((actual - expected).abs() < 1e-7);
         }
         assert!(shape.tessellate(0.05, 0.35).unwrap().triangles.len() >= 32);
+    }
+
+    #[test]
+    fn partial_revolutions_are_saved_and_keep_older_full_turn_projects_readable() {
+        let kernel = Kernel::from_environment().unwrap();
+        let profiles = [
+            (
+                PrimitiveKind::RevolvedSurface,
+                &[[5.0, -2.0], [5.0, 2.0]][..],
+            ),
+            (
+                PrimitiveKind::RevolvedBezierSurface,
+                &[[5.0, -2.0], [5.0, -2.0 / 3.0], [5.0, 2.0 / 3.0], [5.0, 2.0]][..],
+            ),
+        ];
+        for (kind, points) in profiles {
+            let model = PrimitiveModel::new(kind, [0.0; 3])
+                .unwrap()
+                .with_open_polyline(Some(OpenPolylineFeature::from_points(points).unwrap()))
+                .unwrap()
+                .with_revolution_angle(90.0)
+                .unwrap();
+            let serialized = model.serialize();
+            assert!(serialized.starts_with("OPENJEWELCAD_PROJECT=21\n"));
+            assert!(serialized.contains("revolution_angle_deg=90.00000000000000000\n"));
+            assert_eq!(PrimitiveModel::parse(&serialized).unwrap(), model);
+
+            let legacy_full_turn = serialized
+                .replacen("OPENJEWELCAD_PROJECT=21", "OPENJEWELCAD_PROJECT=20", 1)
+                .lines()
+                .filter(|line| !line.starts_with("revolution_angle_deg="))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let migrated = PrimitiveModel::parse(&legacy_full_turn).unwrap();
+            assert_eq!(migrated.revolution_angle_deg, 360.0);
+
+            let shape = model.create_shape(&kernel).unwrap();
+            assert!(shape.is_valid().unwrap());
+            assert!(
+                (shape.mass_properties().unwrap()[1] - 10.0 * std::f64::consts::PI).abs() < 1e-6
+            );
+            for (actual, expected) in shape
+                .bounds_mm()
+                .unwrap()
+                .into_iter()
+                .zip([0.0, -2.0, -5.0, 5.0, 2.0, 0.0])
+            {
+                assert!((actual - expected).abs() < 1e-5);
+            }
+        }
+        let model = PrimitiveModel::new(PrimitiveKind::RevolvedSurface, [0.0; 3]).unwrap();
+        assert!(model.with_revolution_angle(0.0).is_err());
+        assert!(model.with_revolution_angle(360.1).is_err());
+        assert!(model.with_revolution_angle(f64::NAN).is_err());
     }
 
     #[test]
@@ -3656,6 +4962,105 @@ mod tests {
         let bounds = result.bounds_mm().unwrap();
         for (actual, expected) in bounds.into_iter().zip([0.0, 0.0, 0.0, 10.0, 2.0, 2.0]) {
             assert!((actual - expected).abs() < 1e-7);
+        }
+    }
+
+    #[test]
+    fn bezier_curve_extrudes_to_surface_and_round_trips_in_version_twenty_one() {
+        let controls =
+            OpenPolylineFeature::from_points(&[[-5.0, 0.0], [-2.0, 6.0], [2.0, -6.0], [5.0, 0.0]])
+                .unwrap();
+        let curve = PrimitiveModel::new(PrimitiveKind::BezierCurve, [0.0; 3])
+            .unwrap()
+            .with_open_polyline(Some(controls))
+            .unwrap();
+        let serialized = curve.serialize();
+        assert!(serialized.starts_with("OPENJEWELCAD_PROJECT=21\n"));
+        assert_eq!(PrimitiveModel::parse(&serialized).unwrap(), curve);
+        let version_nineteen =
+            serialized.replacen("OPENJEWELCAD_PROJECT=21", "OPENJEWELCAD_PROJECT=19", 1);
+        assert_eq!(PrimitiveModel::parse(&version_nineteen).unwrap(), curve);
+        let version_eighteen =
+            serialized.replacen("OPENJEWELCAD_PROJECT=21", "OPENJEWELCAD_PROJECT=18", 1);
+        assert!(PrimitiveModel::parse(&version_eighteen).is_err());
+        assert!(curve
+            .with_open_polyline(Some(OpenPolylineFeature::default()))
+            .is_err());
+
+        let surface = PrimitiveModel::new(PrimitiveKind::BezierSurface, [5.0, 0.0, 0.0])
+            .unwrap()
+            .with_open_polyline(Some(controls))
+            .unwrap()
+            .with_extrusion_direction([0.0, 0.0, 1.0])
+            .unwrap();
+        assert_eq!(
+            PrimitiveModel::parse(&surface.serialize()).unwrap(),
+            surface
+        );
+        let kernel = Kernel::from_environment().unwrap();
+        let curve_shape = curve.create_shape(&kernel).unwrap();
+        let surface_shape = surface.create_shape(&kernel).unwrap();
+        assert!(curve_shape.is_valid().unwrap());
+        assert!(surface_shape.is_valid().unwrap());
+        let expected_area = curve_shape.length_mm().unwrap() * 5.0;
+        assert!(
+            (surface_shape.mass_properties().unwrap()[1] - expected_area).abs()
+                < expected_area * 1e-2
+        );
+    }
+
+    #[test]
+    fn revolved_bezier_surface_round_trips_and_builds_exact_occt_shell() {
+        let controls = OpenPolylineFeature::from_points(&[
+            [5.0, -2.0],
+            [5.0, -2.0 / 3.0],
+            [5.0, 2.0 / 3.0],
+            [5.0, 2.0],
+        ])
+        .unwrap();
+        let surface = PrimitiveModel::new(PrimitiveKind::RevolvedBezierSurface, [0.0; 3])
+            .unwrap()
+            .with_open_polyline(Some(controls))
+            .unwrap();
+        let serialized = surface.serialize();
+        assert!(serialized.starts_with("OPENJEWELCAD_PROJECT=21\n"));
+        assert_eq!(PrimitiveModel::parse(&serialized).unwrap(), surface);
+        let version_twenty = serialized
+            .replacen("OPENJEWELCAD_PROJECT=21", "OPENJEWELCAD_PROJECT=20", 1)
+            .lines()
+            .filter(|line| !line.starts_with("revolution_angle_deg="))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(PrimitiveModel::parse(&version_twenty).unwrap(), surface);
+        let legacy = serialized.replacen("OPENJEWELCAD_PROJECT=21", "OPENJEWELCAD_PROJECT=19", 1);
+        assert!(PrimitiveModel::parse(&legacy).is_err());
+        assert!(
+            PrimitiveModel::new(PrimitiveKind::RevolvedBezierSurface, [0.0; 3])
+                .unwrap()
+                .with_open_polyline(Some(
+                    OpenPolylineFeature::from_points(&[
+                        [0.0, -2.0],
+                        [5.0, -2.0 / 3.0],
+                        [5.0, 2.0 / 3.0],
+                        [5.0, 2.0],
+                    ])
+                    .unwrap()
+                ))
+                .is_err()
+        );
+
+        let kernel = Kernel::from_environment().unwrap();
+        let shape = surface.create_shape(&kernel).unwrap();
+        assert!(shape.is_valid().unwrap());
+        let properties = shape.mass_properties().unwrap();
+        assert!((properties[1] - 40.0 * std::f64::consts::PI).abs() < 0.4);
+        for (actual, expected) in shape
+            .bounds_mm()
+            .unwrap()
+            .into_iter()
+            .zip([-5.0, -2.0, -5.0, 5.0, 2.0, 5.0])
+        {
+            assert!((actual - expected).abs() < 1e-5);
         }
     }
 
@@ -3724,7 +5129,7 @@ mod tests {
         let legacy = PrimitiveModel::new(PrimitiveKind::Box, [2.0, 3.0, 4.0])
             .unwrap()
             .serialize()
-            .replace("OPENJEWELCAD_PROJECT=17", "OPENJEWELCAD_PROJECT=15")
+            .replace("OPENJEWELCAD_PROJECT=21", "OPENJEWELCAD_PROJECT=15")
             .replace("mirror_x=false\n", "")
             .replace("mirror_y=false\n", "")
             .replace("mirror_z=false\n", "");
@@ -3737,7 +5142,7 @@ mod tests {
         );
         let legacy_with_mirror = mirrored
             .serialize()
-            .replace("OPENJEWELCAD_PROJECT=17", "OPENJEWELCAD_PROJECT=15");
+            .replace("OPENJEWELCAD_PROJECT=21", "OPENJEWELCAD_PROJECT=15");
         assert!(PrimitiveModel::parse(&legacy_with_mirror).is_err());
         assert!(mirror_project(&path.to_string_lossy(), "yz", "sideways").is_err());
         let _ = fs::remove_file(path);
