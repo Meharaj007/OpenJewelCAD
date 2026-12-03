@@ -45,7 +45,7 @@ The complete command catalog, dependency mapping, test expectations, and user-re
 - Main window, viewport, object selection, properties, command feedback, and background job progress/cancellation.
 - Confirm the UI remains responsive during a representative long operation.
 
-**Progress:** Users can repeatedly place the active tool on viewport construction planes with configurable F9 grid snap or F3 curve endpoint/vertex snap, select scene objects by click or window/crossing box from the viewport or object list, move single/group selections by free dragging, an X/Y/Z move gumball, or numeric input, and rotate/scale groups around their shared center through the gumball or command bar. Common edits support undo/redo and multi-object scenes save/reopen. Transform snapping, gumball plane handles, background task progress/cancellation, and long-operation responsiveness remain open.
+**Progress:** Users can repeatedly place the active tool on viewport construction planes with configurable F9 grid snap or F3 curve endpoint/vertex snap, select scene objects by click or window/crossing box from the viewport or object list, move single/group selections by free dragging, X/Y/Z axis handles, XY/XZ/YZ plane handles, or numeric input, and rotate/scale groups around their shared center through the gumball or command bar. Common edits support undo/redo and multi-object scenes save/reopen. Transform snapping, background task progress/cancellation, and long-operation responsiveness remain open.
 
 **Exit:** a reviewer can create, edit, save, reopen, and inspect a basic model.
 

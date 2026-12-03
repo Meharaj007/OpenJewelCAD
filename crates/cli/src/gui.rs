@@ -116,6 +116,7 @@ enum GumballMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GumballHandle {
     MoveAxis(usize),
+    MovePlane(usize, usize),
     RotateAxis(usize),
     ScaleAxis(usize),
 }
@@ -1191,7 +1192,7 @@ impl CadApp {
                 };
                 ([0.0; 3], factor)
             }
-            GumballHandle::MoveAxis(_) => return,
+            GumballHandle::MoveAxis(_) | GumballHandle::MovePlane(_, _) => return,
         };
         if rotation_delta_deg.iter().any(|angle| angle.abs() > 1e-7)
             || (scale_factor - 1.0).abs() > 1e-7
@@ -1304,7 +1305,7 @@ impl CadApp {
         let verb = match mode {
             GumballHandle::RotateAxis(_) => "Rotated",
             GumballHandle::ScaleAxis(_) => "Scaled",
-            GumballHandle::MoveAxis(_) => "Transformed",
+            GumballHandle::MoveAxis(_) | GumballHandle::MovePlane(_, _) => "Transformed",
         };
         self.set_status(
             format!("{verb} {count} selected object(s) with the gumball."),
@@ -3279,6 +3280,16 @@ impl CadApp {
                                 false,
                             );
                         }
+                        GumballHandle::MovePlane(axis_a, axis_b) => {
+                            self.gumball_transform_drag = None;
+                            self.set_status(
+                                format!(
+                                    "Move gumball · dragging {} plane",
+                                    gumball_plane_label(axis_a, axis_b)
+                                ),
+                                false,
+                            );
+                        }
                         GumballHandle::RotateAxis(axis) | GumballHandle::ScaleAxis(axis) => {
                             self.pending_drag_start = None;
                             self.gumball_transform_drag = Some(GumballTransformDrag {
@@ -3334,7 +3345,7 @@ impl CadApp {
                 if self.dragging_object_id.is_some()
                     || matches!(
                         self.dragging_gumball_handle,
-                        Some(GumballHandle::MoveAxis(_))
+                        Some(GumballHandle::MoveAxis(_) | GumballHandle::MovePlane(_, _))
                     )
                 {
                     self.start_scene_drag();
@@ -3357,6 +3368,11 @@ impl CadApp {
                         if let Some(amount) = camera.gumball_axis_delta(axis, motion) {
                             let mut delta = [0.0; 3];
                             delta[axis] = amount;
+                            self.move_selected_scene_objects(delta);
+                        }
+                    }
+                    Some(GumballHandle::MovePlane(axis_a, axis_b)) => {
+                        if let Some(delta) = camera.gumball_plane_delta(axis_a, axis_b, motion) {
                             self.move_selected_scene_objects(delta);
                         }
                     }
@@ -3400,7 +3416,7 @@ impl CadApp {
             }
             if matches!(
                 self.dragging_gumball_handle,
-                Some(GumballHandle::MoveAxis(_))
+                Some(GumballHandle::MoveAxis(_) | GumballHandle::MovePlane(_, _))
             ) || self.dragging_object_id.is_some()
             {
                 self.finish_scene_drag();
@@ -4216,6 +4232,84 @@ impl SceneCamera {
         Some(f64::from(screen_delta.dot(axis_screen) / length_squared))
     }
 
+    fn gumball_plane_delta(
+        self,
+        axis_a: usize,
+        axis_b: usize,
+        screen_delta: Vec2,
+    ) -> Option<[f64; 3]> {
+        if axis_a >= 3 || axis_b >= 3 || axis_a == axis_b {
+            return None;
+        }
+        let origin = self.project([0.0; 3]).position;
+        let mut endpoint_a = [0.0; 3];
+        let mut endpoint_b = [0.0; 3];
+        endpoint_a[axis_a] = 1.0;
+        endpoint_b[axis_b] = 1.0;
+        let screen_a = self.project(endpoint_a).position - origin;
+        let screen_b = self.project(endpoint_b).position - origin;
+        let (amount_a, amount_b) = solve_screen_plane(screen_a, screen_b, screen_delta)?;
+        let mut delta = [0.0; 3];
+        delta[axis_a] = f64::from(amount_a);
+        delta[axis_b] = f64::from(amount_b);
+        Some(delta)
+    }
+
+    fn gumball_plane_coordinates(
+        self,
+        origin: [f32; 3],
+        axis_a: usize,
+        axis_b: usize,
+        pointer: Pos2,
+    ) -> Option<(f32, f32)> {
+        if axis_a >= 3 || axis_b >= 3 || axis_a == axis_b || self.scale <= f32::EPSILON {
+            return None;
+        }
+        let radius = (58.0 / self.scale).clamp(1.0, 100_000.0);
+        let center = self.project(origin).position;
+        let mut endpoint_a = origin;
+        let mut endpoint_b = origin;
+        endpoint_a[axis_a] += radius;
+        endpoint_b[axis_b] += radius;
+        let screen_a = self.project(endpoint_a).position - center;
+        let screen_b = self.project(endpoint_b).position - center;
+        if (screen_a.x * screen_b.y - screen_a.y * screen_b.x).abs() < 180.0 {
+            return None;
+        }
+        solve_screen_plane(screen_a, screen_b, pointer - center)
+    }
+
+    fn gumball_plane_quad(
+        self,
+        origin: [f32; 3],
+        axis_a: usize,
+        axis_b: usize,
+    ) -> Option<[Pos2; 4]> {
+        if axis_a >= 3 || axis_b >= 3 || axis_a == axis_b || self.scale <= f32::EPSILON {
+            return None;
+        }
+        let radius = (58.0 / self.scale).clamp(1.0, 100_000.0);
+        let center = self.project(origin).position;
+        let mut endpoint_a = origin;
+        let mut endpoint_b = origin;
+        endpoint_a[axis_a] += radius;
+        endpoint_b[axis_b] += radius;
+        let screen_a = self.project(endpoint_a).position - center;
+        let screen_b = self.project(endpoint_b).position - center;
+        let area = (screen_a.x * screen_b.y - screen_a.y * screen_b.x).abs();
+        if area < 180.0 {
+            return None;
+        }
+        let low = 0.36;
+        let high = 0.64;
+        Some([
+            center + screen_a * low + screen_b * low,
+            center + screen_a * high + screen_b * low,
+            center + screen_a * high + screen_b * high,
+            center + screen_a * low + screen_b * high,
+        ])
+    }
+
     fn gumball_scale_factor(self, axis: usize, screen_delta: Vec2) -> Option<f64> {
         let movement_mm = self.gumball_axis_delta(axis, screen_delta)?;
         let handle_length_mm = f64::from((58.0 / self.scale).clamp(1.0, 100_000.0));
@@ -4626,6 +4720,46 @@ fn gumball_axis_label(axis: usize) -> &'static str {
     ["X", "Y", "Z"].get(axis).copied().unwrap_or("?")
 }
 
+fn solve_screen_plane(axis_a: Vec2, axis_b: Vec2, screen_delta: Vec2) -> Option<(f32, f32)> {
+    let determinant = axis_a.x * axis_b.y - axis_a.y * axis_b.x;
+    let area_limit = axis_a.length() * axis_b.length();
+    if area_limit <= f32::EPSILON || determinant.abs() / area_limit < 0.12 {
+        return None;
+    }
+    Some((
+        (screen_delta.x * axis_b.y - screen_delta.y * axis_b.x) / determinant,
+        (axis_a.x * screen_delta.y - axis_a.y * screen_delta.x) / determinant,
+    ))
+}
+
+fn gumball_plane_at(
+    camera: SceneCamera,
+    origin: [f32; 3],
+    pointer: Pos2,
+) -> Option<(usize, usize)> {
+    const PLANES: [(usize, usize); 3] = [(0, 1), (0, 2), (1, 2)];
+    PLANES
+        .into_iter()
+        .filter_map(|(axis_a, axis_b)| {
+            let (coordinate_a, coordinate_b) =
+                camera.gumball_plane_coordinates(origin, axis_a, axis_b, pointer)?;
+            (0.36..=0.64).contains(&coordinate_a).then_some(())?;
+            (0.36..=0.64).contains(&coordinate_b).then_some(())?;
+            let center_distance = (coordinate_a - 0.5).powi(2) + (coordinate_b - 0.5).powi(2);
+            Some(((axis_a, axis_b), center_distance))
+        })
+        .min_by(|left, right| left.1.total_cmp(&right.1))
+        .map(|(plane, _)| plane)
+}
+
+fn gumball_plane_label(axis_a: usize, axis_b: usize) -> String {
+    format!(
+        "{}{}",
+        gumball_axis_label(axis_a),
+        gumball_axis_label(axis_b)
+    )
+}
+
 fn gumball_axis_color(axis: usize) -> Color32 {
     match axis {
         0 => Color32::from_rgb(237, 94, 88),
@@ -4695,7 +4829,9 @@ fn gumball_handle_at(
     pointer: Pos2,
 ) -> Option<GumballHandle> {
     match mode {
-        GumballMode::Move => gumball_axis_at(camera, origin, pointer).map(GumballHandle::MoveAxis),
+        GumballMode::Move => gumball_plane_at(camera, origin, pointer)
+            .map(|(axis_a, axis_b)| GumballHandle::MovePlane(axis_a, axis_b))
+            .or_else(|| gumball_axis_at(camera, origin, pointer).map(GumballHandle::MoveAxis)),
         GumballMode::Scale => {
             gumball_axis_at(camera, origin, pointer).map(GumballHandle::ScaleAxis)
         }
@@ -4722,6 +4858,18 @@ fn draw_gumball(painter: &egui::Painter, camera: SceneCamera, origin: [f32; 3], 
     let center = camera.project(origin).position;
     match mode {
         GumballMode::Move | GumballMode::Scale => {
+            if mode == GumballMode::Move {
+                for (axis_a, axis_b) in [(0, 1), (0, 2), (1, 2)] {
+                    let Some(points) = camera.gumball_plane_quad(origin, axis_a, axis_b) else {
+                        continue;
+                    };
+                    painter.add(egui::Shape::convex_polygon(
+                        points.to_vec(),
+                        Color32::from_rgba_unmultiplied(235, 204, 122, 54),
+                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(245, 218, 154, 180)),
+                    ));
+                }
+            }
             for axis in 0..3 {
                 let Some((start, end)) = camera.gumball_axis_segment(origin, axis) else {
                     continue;
@@ -6775,6 +6923,34 @@ mod preview_tests {
         let amount = camera.gumball_axis_delta(0, screen_drag).unwrap();
         assert!((amount - 3.5).abs() < 1e-5);
         assert!(camera.gumball_axis_segment(origin, 1).is_none());
+    }
+
+    #[test]
+    fn move_gumball_plane_handles_pick_and_constrain_to_the_visible_plane() {
+        let rect = egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0));
+        let camera = scene_camera(rect, &[], ViewportCameraState::for_preset(ViewPreset::Top));
+        let origin = [0.0, 0.0, 0.0];
+        let center = camera.project(origin).position;
+        let radius = (58.0 / camera.scale).clamp(1.0, 100_000.0);
+        let x_axis = camera.project([radius, 0.0, 0.0]).position - center;
+        let y_axis = camera.project([0.0, radius, 0.0]).position - center;
+        let pointer = center + x_axis * 0.5 + y_axis * 0.5;
+
+        assert!(camera.gumball_plane_quad(origin, 0, 1).is_some());
+        assert_eq!(gumball_plane_at(camera, origin, pointer), Some((0, 1)));
+        assert_eq!(
+            gumball_handle_at(camera, origin, GumballMode::Move, pointer),
+            Some(GumballHandle::MovePlane(0, 1))
+        );
+        assert!(camera.gumball_plane_quad(origin, 0, 2).is_none());
+
+        let x_per_mm = camera.project([1.0, 0.0, 0.0]).position - center;
+        let y_per_mm = camera.project([0.0, 1.0, 0.0]).position - center;
+        let screen_delta = x_per_mm * 2.5 - y_per_mm * 3.0;
+        let delta = camera.gumball_plane_delta(0, 1, screen_delta).unwrap();
+        assert!((delta[0] - 2.5).abs() < 1e-5);
+        assert!((delta[1] + 3.0).abs() < 1e-5);
+        assert_eq!(delta[2], 0.0);
     }
 
     #[test]
