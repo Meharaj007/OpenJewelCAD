@@ -262,7 +262,7 @@ Record accepted decisions here. Proposed items remain open until reviewed; do no
 - **Status:** Implemented for single and group translation
 - **Decision:** Show color-coded world X, Y, and Z move handles at the average transform origin of the selected objects in each viewport. Dragging a handle projects pointer motion onto that axis and translates the entire selection; free dragging and numeric movement remain available.
 - **Reason:** Axis-constrained viewport movement makes precise object placement direct and familiar to CAD users.
-- **Trade-off:** This gumball only translates. Rotation, scaling, plane handles, snapping, and lasso selection remain future work.
+- **Trade-off:** This gumball only translates. Rotation, scaling, plane handles, transform snapping, and lasso selection remain future work.
 - **Validation:** UI geometry tests cover visible-axis picking, axis-constrained screen-to-world deltas, and hidden axes; the full CLI test suite and Release build are run.
 
 ## TD-034 — Add bounded session undo/redo for scene edits
@@ -280,3 +280,11 @@ Record accepted decisions here. Proposed items remain open until reviewed; do no
 - **Reason:** Window and crossing selection are familiar CAD workflows for building a multi-object selection directly in the viewport.
 - **Trade-off:** Selection uses the projected tessellated geometry; lasso selection, topology-level selection, and layer filters remain future work.
 - **Validation:** UI geometry tests cover full containment, crossing intersection, and existing scene picking; all CLI tests and the Windows Release build are run.
+
+## TD-036 — Snap viewport placement to construction geometry
+
+- **Status:** Implemented for active-tool placement
+- **Decision:** Add session toggles for a configurable construction-grid snap (F9, 0.01–1000 mm) and a 12 px curve-vertex snap (F3). Grid snapping and the adaptive construction grid follow the active Top/Isometric, Front, Right, or custom view plane. Curve snapping targets line, open-polyline, Bezier, and arc endpoints plus the saved vertices of closed polylines; when both modes are enabled, a nearby curve vertex takes priority. The placement preview marks the snap kind and coordinates.
+- **Reason:** Designers need repeatable placement and alignment from the blank canvas without having to enter every location numerically.
+- **Trade-off:** Snapping currently applies to tool placement only. Solid topology snaps, curve midpoints/centers, and snapping during transforms remain future work.
+- **Validation:** UI geometry tests cover grid mapping on Top/Front/Right, exact curve-vertex priority, and grid fallback; all 49 CLI tests and the Windows Release build are run.

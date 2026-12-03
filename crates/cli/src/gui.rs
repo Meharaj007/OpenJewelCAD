@@ -106,6 +106,19 @@ enum InteractionMode {
     Place,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SnapKind {
+    None,
+    Grid,
+    CurveVertex,
+}
+
+#[derive(Clone, Copy)]
+struct SnappedPoint {
+    position_mm: [f64; 3],
+    kind: SnapKind,
+}
+
 #[derive(Clone)]
 struct SceneItem {
     data: SceneObjectData,
@@ -223,6 +236,9 @@ struct CadApp {
     viewport_layout: ViewportLayout,
     active_view: usize,
     wireframe: bool,
+    grid_snap_enabled: bool,
+    curve_snap_enabled: bool,
+    grid_snap_spacing_mm: f64,
     command_line: String,
     command_palette_open: bool,
     palette_focus_pending: bool,
@@ -314,6 +330,9 @@ impl CadApp {
             viewport_layout: ViewportLayout::Single,
             active_view: 3,
             wireframe: false,
+            grid_snap_enabled: false,
+            curve_snap_enabled: false,
+            grid_snap_spacing_mm: 1.0,
             command_line: String::new(),
             command_palette_open: false,
             palette_focus_pending: false,
@@ -2738,6 +2757,18 @@ impl CadApp {
     }
 
     fn show_preview(&mut self, ui: &mut egui::Ui) {
+        let (toggle_curve_snap, toggle_grid_snap) = ui.input(|input| {
+            (
+                input.key_pressed(egui::Key::F3),
+                input.key_pressed(egui::Key::F9),
+            )
+        });
+        if toggle_curve_snap {
+            self.curve_snap_enabled = !self.curve_snap_enabled;
+        }
+        if toggle_grid_snap {
+            self.grid_snap_enabled = !self.grid_snap_enabled;
+        }
         ui.horizontal(|ui| {
             ui.heading("Viewport");
             ui.label(
@@ -2790,7 +2821,6 @@ impl CadApp {
                 if ui.selectable_label(!self.wireframe, "Shaded").clicked() {
                     self.wireframe = false;
                 }
-                ui.separator();
                 for (preset, label, yaw, elevation) in [
                     (ViewPreset::Right, "Right", std::f32::consts::FRAC_PI_2, 0.0),
                     (ViewPreset::Front, "Front", 0.0, 0.0),
@@ -2812,6 +2842,31 @@ impl CadApp {
                     self.fit_viewports();
                 }
             });
+        });
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Snaps").small().color(Color32::GRAY));
+            if ui
+                .selectable_label(self.grid_snap_enabled, "Grid")
+                .on_hover_text("Snap placement to the construction grid (F9)")
+                .clicked()
+            {
+                self.grid_snap_enabled = !self.grid_snap_enabled;
+            }
+            if ui
+                .selectable_label(self.curve_snap_enabled, "Curve vertex")
+                .on_hover_text("Snap placement to curve endpoints and polyline vertices (F3)")
+                .clicked()
+            {
+                self.curve_snap_enabled = !self.curve_snap_enabled;
+            }
+            if self.grid_snap_enabled {
+                ui.add(
+                    egui::DragValue::new(&mut self.grid_snap_spacing_mm)
+                        .speed(0.1)
+                        .range(0.01..=1000.0)
+                        .suffix(" mm"),
+                );
+            }
         });
         ui.add_space(6.0);
         if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
@@ -2996,8 +3051,15 @@ impl CadApp {
             if let Some(pointer) = response.interact_pointer_pos() {
                 match self.interaction_mode {
                     InteractionMode::Place => {
-                        if let Some(position_mm) = camera.placement_point(pointer) {
-                            self.place_current_tool_at(position_mm);
+                        if let Some(snapped) = snapped_placement_point(
+                            pointer,
+                            camera,
+                            &self.scene_objects,
+                            self.grid_snap_enabled,
+                            self.curve_snap_enabled,
+                            self.grid_snap_spacing_mm,
+                        ) {
+                            self.place_current_tool_at(snapped.position_mm);
                         } else {
                             self.set_status(
                                 "Could not map this click onto the active construction plane.",
@@ -3032,9 +3094,16 @@ impl CadApp {
         }
         let hover_position =
             if response.hovered() && self.interaction_mode == InteractionMode::Place {
-                response
-                    .interact_pointer_pos()
-                    .and_then(|pointer| camera.placement_point(pointer))
+                response.interact_pointer_pos().and_then(|pointer| {
+                    snapped_placement_point(
+                        pointer,
+                        camera,
+                        &self.scene_objects,
+                        self.grid_snap_enabled,
+                        self.curve_snap_enabled,
+                        self.grid_snap_spacing_mm,
+                    )
+                })
             } else {
                 None
             };
@@ -3049,6 +3118,7 @@ impl CadApp {
             self.kind,
             hover_position,
             self.wireframe,
+            self.grid_snap_enabled.then_some(self.grid_snap_spacing_mm),
         );
         if self.interaction_mode == InteractionMode::Select {
             if let Some(origin) =
@@ -3616,6 +3686,63 @@ impl SceneCamera {
         }
     }
 
+    fn snap_to_grid(self, point_mm: [f64; 3], spacing_mm: f64) -> [f64; 3] {
+        if !spacing_mm.is_finite() || spacing_mm <= 0.0 {
+            return point_mm;
+        }
+        let snap = |value: f64| (value / spacing_mm).round() * spacing_mm;
+        match self.preset {
+            ViewPreset::Top | ViewPreset::Isometric => {
+                [snap(point_mm[0]), snap(point_mm[1]), point_mm[2]]
+            }
+            ViewPreset::Front => [snap(point_mm[0]), point_mm[1], snap(point_mm[2])],
+            ViewPreset::Right => [point_mm[0], snap(point_mm[1]), snap(point_mm[2])],
+            ViewPreset::Custom => {
+                let point = point_mm.map(|value| value as f32);
+                let right_coordinate = f64::from(dot(point, self.right));
+                let up_coordinate = f64::from(dot(point, self.up));
+                let normal_coordinate = f64::from(dot(point, self.camera));
+                let right = self.right.map(f64::from);
+                let up = self.up.map(f64::from);
+                let normal = self.camera.map(f64::from);
+                std::array::from_fn(|axis| {
+                    right[axis] * snap(right_coordinate)
+                        + up[axis] * snap(up_coordinate)
+                        + normal[axis] * normal_coordinate
+                })
+            }
+        }
+    }
+
+    fn construction_plane_coordinates(self, point_mm: [f64; 3]) -> [f64; 2] {
+        match self.preset {
+            ViewPreset::Top | ViewPreset::Isometric => [point_mm[0], point_mm[1]],
+            ViewPreset::Front => [point_mm[0], point_mm[2]],
+            ViewPreset::Right => [point_mm[1], point_mm[2]],
+            ViewPreset::Custom => {
+                let point = point_mm.map(|value| value as f32);
+                [
+                    f64::from(dot(point, self.right)),
+                    f64::from(dot(point, self.up)),
+                ]
+            }
+        }
+    }
+
+    fn construction_plane_point(self, coordinates_mm: [f64; 2]) -> [f32; 3] {
+        match self.preset {
+            ViewPreset::Top | ViewPreset::Isometric => {
+                [coordinates_mm[0] as f32, coordinates_mm[1] as f32, 0.0]
+            }
+            ViewPreset::Front => [coordinates_mm[0] as f32, 0.0, coordinates_mm[1] as f32],
+            ViewPreset::Right => [0.0, coordinates_mm[0] as f32, coordinates_mm[1] as f32],
+            ViewPreset::Custom => std::array::from_fn(|axis| {
+                self.right[axis] * coordinates_mm[0] as f32
+                    + self.up[axis] * coordinates_mm[1] as f32
+            }),
+        }
+    }
+
     fn workplane_delta(self, screen_delta: Vec2) -> Option<[f64; 3]> {
         let sin_elevation = self.elevation.sin();
         if sin_elevation.abs() < 0.15 || self.scale <= f32::EPSILON {
@@ -3677,6 +3804,76 @@ impl SceneCamera {
         }
         Some(f64::from(screen_delta.dot(axis_screen) / length_squared))
     }
+}
+
+fn snapped_placement_point(
+    pointer: Pos2,
+    camera: SceneCamera,
+    objects: &[SceneItem],
+    grid_snap_enabled: bool,
+    curve_snap_enabled: bool,
+    grid_spacing_mm: f64,
+) -> Option<SnappedPoint> {
+    let placement = camera.placement_point(pointer)?;
+    if curve_snap_enabled {
+        if let Some(position_mm) = nearest_curve_vertex(pointer, camera, objects, 12.0) {
+            return Some(SnappedPoint {
+                position_mm,
+                kind: SnapKind::CurveVertex,
+            });
+        }
+    }
+    if grid_snap_enabled {
+        return Some(SnappedPoint {
+            position_mm: camera.snap_to_grid(placement, grid_spacing_mm),
+            kind: SnapKind::Grid,
+        });
+    }
+    Some(SnappedPoint {
+        position_mm: placement,
+        kind: SnapKind::None,
+    })
+}
+
+fn nearest_curve_vertex(
+    pointer: Pos2,
+    camera: SceneCamera,
+    objects: &[SceneItem],
+    tolerance_px: f32,
+) -> Option<[f64; 3]> {
+    let mut nearest = None;
+    let mut nearest_distance = tolerance_px;
+    let mut nearest_depth = f32::NEG_INFINITY;
+    for item in objects {
+        let kind = item.data.model.kind;
+        let vertices: Vec<[f32; 3]> = match kind {
+            PrimitiveKind::LineCurve
+            | PrimitiveKind::OpenPolylineCurve
+            | PrimitiveKind::BezierCurve
+            | PrimitiveKind::ArcCurve => item
+                .mesh
+                .vertices
+                .first()
+                .copied()
+                .into_iter()
+                .chain(item.mesh.vertices.last().copied())
+                .collect(),
+            PrimitiveKind::PolylineCurve => item.mesh.vertices.clone(),
+            _ => continue,
+        };
+        for vertex in vertices {
+            let projected = camera.project(vertex);
+            let distance = pointer.distance(projected.position);
+            if distance < nearest_distance
+                || (distance == nearest_distance && projected.depth > nearest_depth)
+            {
+                nearest = Some(vertex.map(f64::from));
+                nearest_distance = distance;
+                nearest_depth = projected.depth;
+            }
+        }
+    }
+    nearest
 }
 
 #[derive(Clone)]
@@ -4060,6 +4257,100 @@ fn segment_intersects_rect(start: Pos2, end: Pos2, rect: egui::Rect) -> bool {
     true
 }
 
+fn draw_construction_grid(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    camera: SceneCamera,
+    snap_spacing_mm: Option<f64>,
+) {
+    let corners = [
+        rect.left_top(),
+        rect.right_top(),
+        rect.right_bottom(),
+        rect.left_bottom(),
+    ];
+    let Some(plane_corners) = corners
+        .into_iter()
+        .map(|corner| {
+            camera
+                .placement_point(corner)
+                .map(|point| camera.construction_plane_coordinates(point))
+        })
+        .collect::<Option<Vec<_>>>()
+    else {
+        return;
+    };
+    let low = std::array::from_fn::<_, 2, _>(|axis| {
+        plane_corners
+            .iter()
+            .map(|point| point[axis])
+            .fold(f64::INFINITY, f64::min)
+    });
+    let high = std::array::from_fn::<_, 2, _>(|axis| {
+        plane_corners
+            .iter()
+            .map(|point| point[axis])
+            .fold(f64::NEG_INFINITY, f64::max)
+    });
+    let base_spacing = snap_spacing_mm.unwrap_or(1.0);
+    if !base_spacing.is_finite() || base_spacing <= 0.0 {
+        return;
+    }
+    let origin = camera.project(camera.construction_plane_point([0.0, 0.0]));
+    let axis_x = camera.project(camera.construction_plane_point([base_spacing, 0.0]));
+    let axis_y = camera.project(camera.construction_plane_point([0.0, base_spacing]));
+    let pixels_per_base_step = (axis_x
+        .position
+        .distance(origin.position)
+        .min(axis_y.position.distance(origin.position)))
+    .max(0.001);
+    let mut spacing = base_spacing * (22.0 / pixels_per_base_step).ceil().max(1.0) as f64;
+    let visible_lines =
+        ((high[0] - low[0]) / spacing).ceil() + ((high[1] - low[1]) / spacing).ceil();
+    if visible_lines > 180.0 {
+        spacing *= (visible_lines / 180.0).ceil();
+    }
+    if !spacing.is_finite() || spacing <= 0.0 {
+        return;
+    }
+
+    for axis in 0..2 {
+        let start = (low[axis] / spacing).ceil() * spacing;
+        let mut coordinate = start;
+        while coordinate <= high[axis] && coordinate.is_finite() {
+            let origin_line = coordinate.abs() <= spacing * 1e-9;
+            let stroke = if origin_line {
+                Stroke::new(1.2, Color32::from_rgb(52, 72, 83))
+            } else {
+                Stroke::new(1.0, Color32::from_rgb(31, 39, 49))
+            };
+            let endpoints = if axis == 0 {
+                [
+                    camera.construction_plane_point([coordinate, low[1]]),
+                    camera.construction_plane_point([coordinate, high[1]]),
+                ]
+            } else {
+                [
+                    camera.construction_plane_point([low[0], coordinate]),
+                    camera.construction_plane_point([high[0], coordinate]),
+                ]
+            };
+            painter.line_segment(
+                [
+                    camera.project(endpoints[0]).position,
+                    camera.project(endpoints[1]).position,
+                ],
+                stroke,
+            );
+            let next = coordinate + spacing;
+            if next <= coordinate {
+                break;
+            }
+            coordinate = next;
+        }
+    }
+}
+
 fn draw_scene_preview(
     painter: &egui::Painter,
     rect: egui::Rect,
@@ -4068,32 +4359,16 @@ fn draw_scene_preview(
     selected_ids: &BTreeSet<u64>,
     mode: InteractionMode,
     active_kind: PrimitiveKind,
-    hover_position: Option<[f64; 3]>,
+    hover_position: Option<SnappedPoint>,
     wireframe: bool,
+    grid_snap_spacing_mm: Option<f64>,
 ) {
     painter.rect_filled(
         rect,
         egui::CornerRadius::ZERO,
         Color32::from_rgb(19, 24, 31),
     );
-    let grid_stroke = Stroke::new(1.0, Color32::from_rgb(31, 39, 49));
-    let grid_spacing = 40.0;
-    let mut x = (rect.left() / grid_spacing).floor() * grid_spacing;
-    while x <= rect.right() {
-        painter.line_segment(
-            [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
-            grid_stroke,
-        );
-        x += grid_spacing;
-    }
-    let mut y = (rect.top() / grid_spacing).floor() * grid_spacing;
-    while y <= rect.bottom() {
-        painter.line_segment(
-            [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
-            grid_stroke,
-        );
-        y += grid_spacing;
-    }
+    draw_construction_grid(painter, rect, camera, grid_snap_spacing_mm);
 
     let mut faces = Vec::new();
     for item in objects {
@@ -4212,27 +4487,41 @@ fn draw_scene_preview(
             Color32::from_rgb(156, 169, 184),
         );
     }
-    if let Some(position) = hover_position {
-        let point = camera.project(position.map(|value| value as f32)).position;
+    if let Some(snapped) = hover_position {
+        let point = camera
+            .project(snapped.position_mm.map(|value| value as f32))
+            .position;
+        let snap_color = match snapped.kind {
+            SnapKind::None | SnapKind::Grid => ACCENT,
+            SnapKind::CurveVertex => Color32::from_rgb(255, 194, 94),
+        };
         painter.line_segment(
             [point + Vec2::new(-7.0, 0.0), point + Vec2::new(7.0, 0.0)],
-            Stroke::new(1.4, ACCENT),
+            Stroke::new(1.4, snap_color),
         );
         painter.line_segment(
             [point + Vec2::new(0.0, -7.0), point + Vec2::new(0.0, 7.0)],
-            Stroke::new(1.4, ACCENT),
+            Stroke::new(1.4, snap_color),
         );
+        if snapped.kind == SnapKind::CurveVertex {
+            painter.circle_stroke(point, 5.0, Stroke::new(1.4, snap_color));
+        }
+        let snap_label = match snapped.kind {
+            SnapKind::None => "",
+            SnapKind::Grid => " · Grid",
+            SnapKind::CurveVertex => " · Curve vertex",
+        };
         painter.text(
             point + Vec2::new(10.0, -10.0),
             egui::Align2::LEFT_BOTTOM,
             format!(
-                "{} · {:.2}, {:.2} mm",
+                "{} · {:.2}, {:.2} mm{snap_label}",
                 active_kind.display_name(),
-                position[0],
-                position[1]
+                snapped.position_mm[0],
+                snapped.position_mm[1]
             ),
             egui::FontId::proportional(12.0),
-            Color32::from_rgb(171, 251, 230),
+            snap_color,
         );
     }
     let instruction = if mode == InteractionMode::Place {
@@ -5733,6 +6022,57 @@ mod preview_tests {
         for (actual, expected) in actual.into_iter().zip(expected) {
             assert!((actual - expected).abs() < 1e-5);
         }
+    }
+
+    #[test]
+    fn construction_grid_snaps_in_each_orthographic_workplane() {
+        let rect = egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0));
+        for (preset, point, expected) in [
+            (ViewPreset::Top, [2.6, -3.4, 7.25], [3.0, -3.0, 7.25]),
+            (ViewPreset::Front, [2.6, 7.25, -3.4], [3.0, 7.25, -3.0]),
+            (ViewPreset::Right, [7.25, 2.6, -3.4], [7.25, 3.0, -3.0]),
+        ] {
+            let camera = scene_camera(rect, &[], ViewportCameraState::for_preset(preset));
+            let actual = camera.snap_to_grid(point, 1.0);
+            for (actual, expected) in actual.into_iter().zip(expected) {
+                assert!((actual - expected).abs() < 1e-5);
+            }
+        }
+    }
+
+    #[test]
+    fn placement_snaps_to_exact_curve_endpoints_before_grid() {
+        let model = PrimitiveModel::new(PrimitiveKind::LineCurve, [0.0; 3]).unwrap();
+        let item = SceneItem {
+            data: SceneObjectData { id: 1, model },
+            mesh: PreviewMesh {
+                vertices: vec![[-5.0, 0.0, 0.0], [5.0, 0.0, 0.0]],
+                faces: Vec::new(),
+            },
+            analysis: None,
+        };
+        let rect = egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0));
+        let camera = scene_camera(
+            rect,
+            std::slice::from_ref(&item),
+            ViewportCameraState::for_preset(ViewPreset::Front),
+        );
+        let endpoint = [5.0, 0.0, 0.0];
+        let pointer = camera.project(endpoint).position + Vec2::new(3.0, 4.0);
+        let snapped = snapped_placement_point(pointer, camera, &[item], true, true, 1.0).unwrap();
+        assert_eq!(snapped.kind, SnapKind::CurveVertex);
+        assert_eq!(snapped.position_mm, endpoint.map(f64::from));
+    }
+
+    #[test]
+    fn placement_grid_snap_rounds_coordinates_when_curve_snap_misses() {
+        let rect = egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0));
+        let camera = scene_camera(rect, &[], ViewportCameraState::for_preset(ViewPreset::Top));
+        let point = [2.6, -3.4, 0.0];
+        let pointer = camera.project(point.map(|value| value as f32)).position;
+        let snapped = snapped_placement_point(pointer, camera, &[], true, true, 1.0).unwrap();
+        assert_eq!(snapped.kind, SnapKind::Grid);
+        assert_eq!(snapped.position_mm, [3.0, -3.0, 0.0]);
     }
 
     #[test]
