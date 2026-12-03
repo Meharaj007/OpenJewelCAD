@@ -474,7 +474,9 @@ impl CadApp {
             })
             .collect();
         if !deltas.is_empty() {
+            let count = deltas.len();
             self.record_scene_edit(SceneEdit::Move { deltas });
+            self.set_status(format!("Moved {count} selected object(s)."), false);
         }
     }
 
@@ -1099,6 +1101,37 @@ impl CadApp {
                 self.analysis = item.analysis;
             }
         }
+    }
+
+    fn move_selected_scene_objects_snapped(
+        &mut self,
+        raw_delta_mm: [f64; 3],
+        camera: SceneCamera,
+        constrained_axes: Option<[bool; 3]>,
+    ) {
+        let Some(anchor_mm) =
+            scene_selection_origin(&self.scene_objects, &self.selected_object_ids)
+        else {
+            return;
+        };
+        let (delta_mm, snap_kind) = snapped_transform_delta(
+            anchor_mm.map(f64::from),
+            raw_delta_mm,
+            camera,
+            &self.scene_objects,
+            &self.selected_object_ids,
+            self.grid_snap_enabled,
+            self.curve_snap_enabled,
+            self.grid_snap_spacing_mm,
+            constrained_axes,
+        );
+        self.move_selected_scene_objects(delta_mm);
+        let status = match snap_kind {
+            SnapKind::None => "Moving selection.".to_owned(),
+            SnapKind::Grid => "Move snapped to the construction grid.".to_owned(),
+            SnapKind::CurveVertex => "Move snapped to a curve vertex.".to_owned(),
+        };
+        self.set_status(status, false);
     }
 
     fn transform_selected_scene_objects(
@@ -3129,14 +3162,14 @@ impl CadApp {
             ui.label(egui::RichText::new("Snaps").small().color(Color32::GRAY));
             if ui
                 .selectable_label(self.grid_snap_enabled, "Grid")
-                .on_hover_text("Snap placement to the construction grid (F9)")
+                .on_hover_text("Snap placements and viewport moves to the construction grid (F9)")
                 .clicked()
             {
                 self.grid_snap_enabled = !self.grid_snap_enabled;
             }
             if ui
                 .selectable_label(self.curve_snap_enabled, "Curve vertex")
-                .on_hover_text("Snap placement to curve endpoints and polyline vertices (F3)")
+                .on_hover_text("Snap placements and viewport moves to curve endpoints and polyline vertices (F3)")
                 .clicked()
             {
                 self.curve_snap_enabled = !self.curve_snap_enabled;
@@ -3367,13 +3400,26 @@ impl CadApp {
                     Some(GumballHandle::MoveAxis(axis)) => {
                         if let Some(amount) = camera.gumball_axis_delta(axis, motion) {
                             let mut delta = [0.0; 3];
+                            let mut constrained_axes = [false; 3];
                             delta[axis] = amount;
-                            self.move_selected_scene_objects(delta);
+                            constrained_axes[axis] = true;
+                            self.move_selected_scene_objects_snapped(
+                                delta,
+                                camera,
+                                Some(constrained_axes),
+                            );
                         }
                     }
                     Some(GumballHandle::MovePlane(axis_a, axis_b)) => {
                         if let Some(delta) = camera.gumball_plane_delta(axis_a, axis_b, motion) {
-                            self.move_selected_scene_objects(delta);
+                            let mut constrained_axes = [false; 3];
+                            constrained_axes[axis_a] = true;
+                            constrained_axes[axis_b] = true;
+                            self.move_selected_scene_objects_snapped(
+                                delta,
+                                camera,
+                                Some(constrained_axes),
+                            );
                         }
                     }
                     Some(GumballHandle::RotateAxis(_) | GumballHandle::ScaleAxis(_)) => {
@@ -3388,7 +3434,11 @@ impl CadApp {
                 && self.dragging_object_id.is_some()
             {
                 if let Some(delta) = camera.drag_delta(motion) {
-                    self.move_selected_scene_objects(delta);
+                    self.move_selected_scene_objects_snapped(
+                        delta,
+                        camera,
+                        camera.drag_constraint_axes(),
+                    );
                 }
             } else if response.dragged_by(egui::PointerButton::Primary)
                 && self.interaction_mode == InteractionMode::Select
@@ -4206,6 +4256,22 @@ impl SceneCamera {
         }
     }
 
+    fn drag_constraint_axes(self) -> Option<[bool; 3]> {
+        match self.preset {
+            ViewPreset::Top | ViewPreset::Isometric => Some([true, true, false]),
+            ViewPreset::Front => Some([true, false, true]),
+            ViewPreset::Right => Some([false, true, true]),
+            ViewPreset::Custom => None,
+        }
+    }
+
+    fn point_on_drag_plane(self, reference_mm: [f64; 3], point_mm: [f64; 3]) -> [f64; 3] {
+        let reference = reference_mm.map(|value| value as f32);
+        let point = point_mm.map(|value| value as f32);
+        let depth_delta = f64::from(dot(reference, self.camera) - dot(point, self.camera));
+        std::array::from_fn(|axis| point_mm[axis] + f64::from(self.camera[axis]) * depth_delta)
+    }
+
     fn gumball_axis_segment(self, origin: [f32; 3], axis: usize) -> Option<(Pos2, Pos2)> {
         if axis >= 3 || self.scale <= f32::EPSILON {
             return None;
@@ -4356,7 +4422,7 @@ fn snapped_placement_point(
 ) -> Option<SnappedPoint> {
     let placement = camera.placement_point(pointer)?;
     if curve_snap_enabled {
-        if let Some(position_mm) = nearest_curve_vertex(pointer, camera, objects, 12.0) {
+        if let Some(position_mm) = nearest_curve_vertex(pointer, camera, objects, 12.0, None) {
             return Some(SnappedPoint {
                 position_mm,
                 kind: SnapKind::CurveVertex,
@@ -4380,11 +4446,15 @@ fn nearest_curve_vertex(
     camera: SceneCamera,
     objects: &[SceneItem],
     tolerance_px: f32,
+    excluded_ids: Option<&BTreeSet<u64>>,
 ) -> Option<[f64; 3]> {
     let mut nearest = None;
     let mut nearest_distance = tolerance_px;
     let mut nearest_depth = f32::NEG_INFINITY;
     for item in objects {
+        if excluded_ids.is_some_and(|ids| ids.contains(&item.data.id)) {
+            continue;
+        }
         let kind = item.data.model.kind;
         let vertices: Vec<[f32; 3]> = match kind {
             PrimitiveKind::LineCurve
@@ -4414,6 +4484,66 @@ fn nearest_curve_vertex(
         }
     }
     nearest
+}
+
+fn snapped_transform_delta(
+    anchor_mm: [f64; 3],
+    raw_delta_mm: [f64; 3],
+    camera: SceneCamera,
+    objects: &[SceneItem],
+    selected_ids: &BTreeSet<u64>,
+    grid_snap_enabled: bool,
+    curve_snap_enabled: bool,
+    grid_spacing_mm: f64,
+    constrained_axes: Option<[bool; 3]>,
+) -> ([f64; 3], SnapKind) {
+    let candidate_mm = std::array::from_fn(|axis| anchor_mm[axis] + raw_delta_mm[axis]);
+    if curve_snap_enabled {
+        let candidate_screen = camera
+            .project(candidate_mm.map(|value| value as f32))
+            .position;
+        if let Some(vertex_mm) =
+            nearest_curve_vertex(candidate_screen, camera, objects, 12.0, Some(selected_ids))
+        {
+            let snapped_mm = if let Some(constrained_axes) = constrained_axes {
+                std::array::from_fn(|axis| {
+                    if constrained_axes[axis] {
+                        vertex_mm[axis]
+                    } else {
+                        candidate_mm[axis]
+                    }
+                })
+            } else {
+                camera.point_on_drag_plane(candidate_mm, vertex_mm)
+            };
+            return (
+                std::array::from_fn(|axis| snapped_mm[axis] - anchor_mm[axis]),
+                SnapKind::CurveVertex,
+            );
+        }
+    }
+    if grid_snap_enabled {
+        let snapped_mm = if let Some(constrained_axes) = constrained_axes {
+            if !grid_spacing_mm.is_finite() || grid_spacing_mm <= 0.0 {
+                candidate_mm
+            } else {
+                std::array::from_fn(|axis| {
+                    if constrained_axes[axis] {
+                        (candidate_mm[axis] / grid_spacing_mm).round() * grid_spacing_mm
+                    } else {
+                        candidate_mm[axis]
+                    }
+                })
+            }
+        } else {
+            camera.snap_to_grid(candidate_mm, grid_spacing_mm)
+        };
+        return (
+            std::array::from_fn(|axis| snapped_mm[axis] - anchor_mm[axis]),
+            SnapKind::Grid,
+        );
+    }
+    (raw_delta_mm, SnapKind::None)
 }
 
 #[derive(Clone)]
@@ -6901,6 +7031,122 @@ mod preview_tests {
         let snapped = snapped_placement_point(pointer, camera, &[], true, true, 1.0).unwrap();
         assert_eq!(snapped.kind, SnapKind::Grid);
         assert_eq!(snapped.position_mm, [3.0, -3.0, 0.0]);
+    }
+
+    #[test]
+    fn transform_grid_snap_respects_axis_and_plane_constraints() {
+        let rect = egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0));
+        let camera = scene_camera(rect, &[], ViewportCameraState::for_preset(ViewPreset::Top));
+        let selected = BTreeSet::new();
+        let anchor = [0.4, 0.4, 8.0];
+
+        let (free_delta, free_snap) = snapped_transform_delta(
+            anchor,
+            [0.3, 0.3, 0.0],
+            camera,
+            &[],
+            &selected,
+            true,
+            false,
+            1.0,
+            camera.drag_constraint_axes(),
+        );
+        assert_eq!(free_snap, SnapKind::Grid);
+        assert!((free_delta[0] - 0.6).abs() < 1e-8);
+        assert!((free_delta[1] - 0.6).abs() < 1e-8);
+        assert_eq!(free_delta[2], 0.0);
+
+        let (axis_delta, axis_snap) = snapped_transform_delta(
+            anchor,
+            [0.3, 0.0, 0.0],
+            camera,
+            &[],
+            &selected,
+            true,
+            false,
+            1.0,
+            Some([true, false, false]),
+        );
+        assert_eq!(axis_snap, SnapKind::Grid);
+        assert!((axis_delta[0] - 0.6).abs() < 1e-8);
+        assert_eq!(axis_delta[1], 0.0);
+        assert_eq!(axis_delta[2], 0.0);
+
+        let (plane_delta, plane_snap) = snapped_transform_delta(
+            anchor,
+            [0.3, 0.3, 0.0],
+            camera,
+            &[],
+            &selected,
+            true,
+            false,
+            1.0,
+            Some([true, true, false]),
+        );
+        assert_eq!(plane_snap, SnapKind::Grid);
+        assert!((plane_delta[0] - 0.6).abs() < 1e-8);
+        assert!((plane_delta[1] - 0.6).abs() < 1e-8);
+        assert_eq!(plane_delta[2], 0.0);
+    }
+
+    #[test]
+    fn transform_curve_snap_targets_unselected_curve_vertices() {
+        let curve_item = |id, vertex| SceneItem {
+            data: SceneObjectData {
+                id,
+                model: PrimitiveModel::new(PrimitiveKind::LineCurve, [0.0; 3]).unwrap(),
+            },
+            mesh: PreviewMesh {
+                vertices: vec![vertex, vertex],
+                faces: Vec::new(),
+            },
+            analysis: None,
+        };
+        let objects = vec![
+            curve_item(1, [1.8, 1.8, 4.0]),
+            curve_item(2, [2.0, 2.0, 5.0]),
+        ];
+        let selected = BTreeSet::from([1]);
+        let rect = egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0));
+        let camera = scene_camera(rect, &[], ViewportCameraState::for_preset(ViewPreset::Top));
+        let (delta, snap_kind) = snapped_transform_delta(
+            [0.4, 0.4, 4.0],
+            [1.4, 1.4, 0.0],
+            camera,
+            &objects,
+            &selected,
+            true,
+            true,
+            1.0,
+            camera.drag_constraint_axes(),
+        );
+
+        assert_eq!(snap_kind, SnapKind::CurveVertex);
+        assert!((delta[0] - 1.6).abs() < 1e-6);
+        assert!((delta[1] - 1.6).abs() < 1e-6);
+        assert_eq!(delta[2], 0.0);
+    }
+
+    #[test]
+    fn custom_view_curve_snap_preserves_the_active_drag_plane() {
+        let rect = egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0));
+        let camera = scene_camera(
+            rect,
+            &[],
+            ViewportCameraState::for_preset(ViewPreset::Custom),
+        );
+        let reference = [1.25, -2.5, 3.75];
+        let curve_vertex = [-4.0, 5.0, 7.0];
+        let snapped = camera.point_on_drag_plane(reference, curve_vertex);
+        let target_screen = camera
+            .project(curve_vertex.map(|value| value as f32))
+            .position;
+        let snapped_screen = camera.project(snapped.map(|value| value as f32)).position;
+
+        assert!(target_screen.distance(snapped_screen) < 1e-4);
+        let reference_depth = dot(reference.map(|value| value as f32), camera.camera);
+        let snapped_depth = dot(snapped.map(|value| value as f32), camera.camera);
+        assert!((reference_depth - snapped_depth).abs() < 1e-4);
     }
 
     #[test]

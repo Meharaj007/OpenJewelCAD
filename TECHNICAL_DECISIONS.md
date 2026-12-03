@@ -262,7 +262,7 @@ Record accepted decisions here. Proposed items remain open until reviewed; do no
 - **Status:** Implemented for single and group translation
 - **Decision:** Show color-coded world X, Y, and Z move handles at the average transform origin of the selected objects in each viewport. Dragging a handle projects pointer motion onto that axis and translates the entire selection; free dragging and numeric movement remain available.
 - **Reason:** Axis-constrained viewport movement makes precise object placement direct and familiar to CAD users.
-- **Trade-off:** This decision covers the Move mode. Rotate and Scale modes use world axes; transform snapping and lasso selection remain future work.
+- **Trade-off:** This decision covers the Move mode. Rotate and Scale modes use world axes; their snap behavior and lasso selection remain future work.
 - **Validation:** UI geometry tests cover visible-axis picking, axis-constrained screen-to-world deltas, and hidden axes; the full CLI test suite and Release build are run.
 
 ## TD-034 — Add bounded session undo/redo for scene edits
@@ -283,11 +283,11 @@ Record accepted decisions here. Proposed items remain open until reviewed; do no
 
 ## TD-036 — Snap viewport placement to construction geometry
 
-- **Status:** Implemented for active-tool placement
-- **Decision:** Add session toggles for a configurable construction-grid snap (F9, 0.01–1000 mm) and a 12 px curve-vertex snap (F3). Grid snapping and the adaptive construction grid follow the active Top/Isometric, Front, Right, or custom view plane. Curve snapping targets line, open-polyline, Bezier, and arc endpoints plus the saved vertices of closed polylines; when both modes are enabled, a nearby curve vertex takes priority. The placement preview marks the snap kind and coordinates.
+- **Status:** Implemented for active-tool placement and object moves
+- **Decision:** Add session toggles for a configurable construction-grid snap (F9, 0.01–1000 mm) and a 12 px curve-vertex snap (F3). Grid snapping and the adaptive construction grid follow the active Top/Isometric, Front, Right, or custom view plane. Curve snapping targets line, open-polyline, Bezier, and arc endpoints plus the saved vertices of closed polylines; when both modes are enabled, a nearby curve vertex takes priority. These snaps apply to tool placement and free selected-object moves. During axis/plane gumball moves, grid snapping changes only allowed coordinates, while nearby curve vertices snap the allowed coordinates without changing locked coordinates; selected objects are excluded as snap targets.
 - **Reason:** Designers need repeatable placement and alignment from the blank canvas without having to enter every location numerically.
-- **Trade-off:** Snapping currently applies to tool placement only. Solid topology snaps, curve midpoints/centers, and snapping during transforms remain future work.
-- **Validation:** UI geometry tests cover grid mapping on Top/Front/Right, exact curve-vertex priority, and grid fallback; all 49 CLI tests and the Windows Release build are run.
+- **Trade-off:** Solid topology snaps, curve midpoints/centers, and snap behavior for rotation/scale remain future work.
+- **Validation:** UI geometry tests cover grid mapping on Top/Front/Right, exact curve-vertex priority, grid fallback, constrained transform snapping, and custom-view plane preservation; all 58 CLI tests and the Windows Release build are run.
 
 ## TD-037 — Transform a selected group around its shared center
 
@@ -310,5 +310,13 @@ Record accepted decisions here. Proposed items remain open until reviewed; do no
 - **Status:** Implemented for XY, XZ, and YZ group translation
 - **Decision:** Add three translucent plane handles to Move mode. Each handle occupies a bounded patch between the positive world-axis arrows; dragging solves pointer motion against both projected world axes and translates the selected objects in that plane. Hide handles that project edge-on. Plane drags share the existing grouped move history and undo behavior.
 - **Reason:** Assembly work often needs precise two-axis movement while keeping the third coordinate fixed.
-- **Trade-off:** Plane handles apply only to Move mode. Plane rotation, plane scale, local-axis handles, and transform snapping remain future work.
+- **Trade-off:** Plane handles apply only to Move mode. Plane rotation, plane scale, and local-axis handles remain future work.
 - **Validation:** UI geometry tests verify visible-plane picking, edge-on hiding, world-plane delta mapping, and group translation; all CLI tests and the Windows Release build are run.
+
+## TD-040 — Apply construction snaps to viewport moves
+
+- **Status:** Implemented for free, axis, and plane translation
+- **Decision:** Reuse the F9 construction-grid and F3 curve-vertex toggles during selected-object dragging. Free drags snap the selection origin on the active construction plane. Axis and plane gumball drags snap only their allowed world coordinates, preserving the locked coordinates. Curve snaps exclude selected objects, project onto the active drag plane, and take priority over grid snaps when a vertex is within 12 screen pixels.
+- **Reason:** Designers need predictable placement alignment while moving existing parts, without breaking the gumball's axis or plane constraint.
+- **Trade-off:** Rotation and scale snapping, midpoint/center snaps, and solid topology snaps remain future work.
+- **Validation:** UI geometry tests cover constrained grid rounding, snapping to an unselected curve vertex, and view-plane preservation; all CLI tests and the Windows Release build are run.
