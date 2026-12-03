@@ -246,5 +246,13 @@ Record accepted decisions here. Proposed items remain open until reviewed; do no
 - **Status:** Implemented for the initial scene editor
 - **Decision:** Support single-view and four-view layouts with independent camera, zoom, and pan state for Top, Front, Right, and Perspective views. Place new objects on each view's construction plane and move selected objects along that view's axes.
 - **Reason:** Orthographic views make positioning and dimension checks practical while keeping a perspective view available for overall shape inspection.
-- **Trade-off:** View layout and camera state are currently session settings; there is no layer system, multiple selection, gumball, or saved per-project viewport arrangement.
+- **Trade-off:** View layout and camera state are currently session settings; there is no layer system, window selection, gumball, or saved per-project viewport arrangement.
 - **Validation:** Rust tests cover front/right construction-plane mapping and front-view movement; all CLI tests and a Windows Release build passed. A live four-view visual walkthrough remains to be completed.
+
+## TD-032 — Support group selection and transforms
+
+- **Status:** Implemented for click selection
+- **Decision:** Keep one active object for property editing and measurement, while storing a set of selected object IDs for viewport highlighting and group movement. Ctrl-click toggles membership in the viewport or object list. Dragging or the `Move dx dy dz` command translates the whole selection.
+- **Reason:** Designers routinely position related stones, prongs, and setting parts together while retaining per-object parametric properties.
+- **Trade-off:** Selection is click-based and movement is translation-only; box selection, rotation/scale of groups, and a gumball are not implemented.
+- **Validation:** Rust tests verify that group translation updates every selected object's saved transform and preview coordinates while leaving unselected objects unchanged; the full CLI suite is run for this change.

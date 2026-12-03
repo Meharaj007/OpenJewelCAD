@@ -27,7 +27,7 @@ Current implementation:
 - A Rust FFI crate that loads the kernel DLL, checks its ABI version, owns shape handles safely, and converts kernel errors.
 - A Rust desktop app that opens to a project manager with create/open actions, a persisted recent-project list, and a folder browser for `.ojcad` files.
 - A modern dark editor workspace with a left primitive toolbox, an object list, and a fitted central viewport. Switch between one large view and a four-view Top/Front/Right/Perspective layout with independent camera navigation.
-- A multi-object canvas workflow: choose a tool and click a viewport repeatedly to place objects on its construction plane, select objects from the canvas or object list, drag them along the active view's axes, or adjust numeric transforms and regenerate.
+- A multi-object canvas workflow: choose a tool and click a viewport repeatedly to place objects on its construction plane, Ctrl-click objects in the viewport or object list to build a group selection, then drag or use `Move dx dy dz` to transform the group along the active view's axes.
 - A persistent CAD command bar: enter a tool name with optional dimensions (for example, `Box 10 10 2`), then click the viewport to place it; use `Select 3`, `Move 1 0 0`, `Top`, `Fit`, `Wireframe`, `Shaded`, or `Save` for common editing actions.
 - World-plane mirror controls for the model and Boolean tool, with live preview, exact OCCT regeneration, and saved mirror settings.
 - A searchable modeling-tool palette, opened with **Ctrl+K**, so curve, surface, solid, and jewelry generators can be found by name.

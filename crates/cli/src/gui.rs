@@ -6,6 +6,7 @@ use super::{
 use eframe::egui::{self, Color32, Pos2, Sense, Shape, Stroke, Vec2};
 use openjewelcad_cad_ffi::TriangleMesh;
 use rfd::FileDialog;
+use std::collections::BTreeSet;
 use std::error::Error;
 use std::fs;
 use std::io;
@@ -108,6 +109,7 @@ struct CadApp {
     scene_objects: Vec<SceneItem>,
     next_object_id: u64,
     selected_object_id: Option<u64>,
+    selected_object_ids: BTreeSet<u64>,
     interaction_mode: InteractionMode,
     dragging_object_id: Option<u64>,
     kind: PrimitiveKind,
@@ -187,6 +189,7 @@ impl CadApp {
             scene_objects: Vec::new(),
             next_object_id: 1,
             selected_object_id: None,
+            selected_object_ids: BTreeSet::new(),
             interaction_mode: InteractionMode::Select,
             dragging_object_id: None,
             kind: PrimitiveKind::Box,
@@ -246,7 +249,7 @@ impl CadApp {
     fn new_project(&mut self) {
         self.scene_objects.clear();
         self.next_object_id = 1;
-        self.selected_object_id = None;
+        self.clear_scene_selection();
         self.interaction_mode = InteractionMode::Select;
         self.dragging_object_id = None;
         self.kind = PrimitiveKind::Box;
@@ -302,7 +305,7 @@ impl CadApp {
                     .map(scene_item_from_model)
                     .collect();
                 self.next_object_id = document.next_object_id;
-                self.selected_object_id = None;
+                self.clear_scene_selection();
                 self.interaction_mode = InteractionMode::Select;
                 self.dragging_object_id = None;
                 if let Some(id) = self.scene_objects.first().map(|item| item.data.id) {
@@ -344,7 +347,7 @@ impl CadApp {
             Ok(()) => {
                 self.scene_objects.clear();
                 self.next_object_id = 1;
-                self.selected_object_id = None;
+                self.clear_scene_selection();
                 self.interaction_mode = InteractionMode::Select;
                 self.dragging_object_id = None;
                 self.reset_editor_tool();
@@ -639,6 +642,12 @@ impl CadApp {
     }
 
     fn load_scene_item_into_editor(&mut self, id: u64) {
+        self.selected_object_ids.clear();
+        self.selected_object_ids.insert(id);
+        self.load_scene_item_properties(id);
+    }
+
+    fn load_scene_item_properties(&mut self, id: u64) {
         let Some((data, mesh, analysis)) = self
             .scene_objects
             .iter()
@@ -683,6 +692,34 @@ impl CadApp {
         );
     }
 
+    fn clear_scene_selection(&mut self) {
+        self.selected_object_id = None;
+        self.selected_object_ids.clear();
+    }
+
+    fn toggle_scene_selection(&mut self, id: u64) {
+        if self.selected_object_ids.remove(&id) {
+            if self.selected_object_id == Some(id) {
+                if let Some(next_id) = self.selected_object_ids.iter().next().copied() {
+                    self.load_scene_item_properties(next_id);
+                } else {
+                    self.clear_scene_selection();
+                    self.reset_editor_tool();
+                    self.set_status("Selection cleared", false);
+                }
+            } else {
+                self.set_status(format!("Removed object {id} from selection"), false);
+            }
+        } else {
+            self.selected_object_ids.insert(id);
+            self.load_scene_item_properties(id);
+            self.set_status(
+                format!("Selected {} objects", self.selected_object_ids.len()),
+                false,
+            );
+        }
+    }
+
     fn place_current_tool_at(&mut self, position_mm: [f64; 3]) {
         if self.scene_objects.len() >= super::MAX_SCENE_OBJECTS {
             self.set_status(
@@ -717,7 +754,7 @@ impl CadApp {
                 let location = item.data.model.transform.translation_mm;
                 self.scene_objects.push(item);
                 self.next_object_id = next_id;
-                self.selected_object_id = None;
+                self.clear_scene_selection();
                 self.analysis = None;
                 self.preview_mesh = None;
                 self.interaction_mode = InteractionMode::Place;
@@ -750,42 +787,25 @@ impl CadApp {
             return;
         };
         self.scene_objects.remove(index);
+        self.selected_object_ids.remove(&id);
         if self.selected_object_id == Some(id) {
-            self.selected_object_id = None;
-            self.reset_editor_tool();
+            if let Some(next_id) = self.selected_object_ids.iter().next().copied() {
+                self.load_scene_item_properties(next_id);
+            } else {
+                self.clear_scene_selection();
+                self.reset_editor_tool();
+            }
         }
         self.set_status(format!("Deleted object {id}"), false);
     }
 
-    fn move_scene_object(&mut self, id: u64, delta_mm: [f64; 3]) {
-        if delta_mm.iter().all(|delta| delta.abs() <= f64::EPSILON) {
-            return;
-        }
-        let Some(item) = self
-            .scene_objects
-            .iter_mut()
-            .find(|item| item.data.id == id)
-        else {
-            return;
-        };
-        for axis in 0..3 {
-            item.data.model.transform.translation_mm[axis] += delta_mm[axis];
-        }
-        for point in &mut item.mesh.vertices {
-            for axis in 0..3 {
-                point[axis] += delta_mm[axis] as f32;
+    fn move_selected_scene_objects(&mut self, delta_mm: [f64; 3]) {
+        translate_scene_items(&mut self.scene_objects, &self.selected_object_ids, delta_mm);
+        if let Some(id) = self.selected_object_id {
+            if let Some(item) = self.scene_objects.iter().find(|item| item.data.id == id) {
+                self.transform = item.data.model.transform;
+                self.analysis = item.analysis;
             }
-        }
-        if let Some(analysis) = &mut item.analysis {
-            for axis in 0..3 {
-                analysis.bounds_mm[axis] += delta_mm[axis];
-                analysis.bounds_mm[axis + 3] += delta_mm[axis];
-                analysis.center_of_mass_mm[axis] += delta_mm[axis];
-            }
-        }
-        if self.selected_object_id == Some(id) {
-            self.transform = item.data.model.transform;
-            self.analysis = item.analysis;
         }
     }
 
@@ -1278,7 +1298,16 @@ impl CadApp {
                     .auto_shrink([false, false])
                     .max_height((panel_height - 24.0).max(120.0))
                     .show(ui, |ui| {
-                ui.heading(format!("Objects · {}", self.scene_objects.len()));
+                ui.heading(format!(
+                    "Objects · {} · {} selected",
+                    self.scene_objects.len(),
+                    self.selected_object_ids.len()
+                ));
+                ui.label(
+                    egui::RichText::new("Ctrl-click to add or remove objects from selection")
+                        .small()
+                        .color(Color32::GRAY),
+                );
                 if self.scene_objects.is_empty() {
                     ui.label(egui::RichText::new("No objects yet · choose a tool and click Place").small().color(Color32::GRAY));
                 } else {
@@ -1287,12 +1316,13 @@ impl CadApp {
                         ui.horizontal(|ui| {
                             if ui
                                 .selectable_label(
-                                    self.selected_object_id == Some(id),
+                                    self.selected_object_ids.contains(&id),
                                     format!("{} {id}", item.data.model.kind.display_name()),
                                 )
                                 .clicked()
                             {
-                                requested_selection = Some(id);
+                                requested_selection =
+                                    Some((id, ui.input(|input| input.modifiers.command)));
                             }
                             if ui.small_button("×").on_hover_text("Delete this object").clicked() {
                                 requested_delete = Some(id);
@@ -2191,8 +2221,12 @@ impl CadApp {
                     });
                 if let Some(id) = requested_delete {
                     self.delete_scene_object(id);
-                } else if let Some(id) = requested_selection {
-                    self.load_scene_item_into_editor(id);
+                } else if let Some((id, additive)) = requested_selection {
+                    if additive {
+                        self.toggle_scene_selection(id);
+                    } else {
+                        self.load_scene_item_into_editor(id);
+                    }
                 }
             });
     }
@@ -2204,7 +2238,7 @@ impl CadApp {
                 self.transform.translation_mm = [0.0; 3];
             }
             self.interaction_mode = InteractionMode::Place;
-            self.selected_object_id = None;
+            self.clear_scene_selection();
             return;
         }
         let circle_radius = self.parameters_mm[0];
@@ -2220,7 +2254,7 @@ impl CadApp {
         self.kind = kind;
         self.parameters_mm = kind.defaults();
         self.transform = TransformParams::IDENTITY;
-        self.selected_object_id = None;
+        self.clear_scene_selection();
         self.interaction_mode = InteractionMode::Place;
         self.revolution_angle_deg =
             if uses_surface_revolution(previous_kind) && uses_surface_revolution(kind) {
@@ -2407,7 +2441,7 @@ impl CadApp {
                         self.transform.translation_mm = [0.0; 3];
                     }
                     self.interaction_mode = InteractionMode::Place;
-                    self.selected_object_id = None;
+                    self.clear_scene_selection();
                     self.analysis = None;
                     self.preview_mesh = None;
                 }
@@ -2416,7 +2450,7 @@ impl CadApp {
                     .clicked()
                 {
                     self.interaction_mode = InteractionMode::Select;
-                    self.selected_object_id = None;
+                    self.clear_scene_selection();
                     self.analysis = None;
                     self.preview_mesh = None;
                 }
@@ -2452,7 +2486,7 @@ impl CadApp {
         ui.add_space(6.0);
         if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
             self.interaction_mode = InteractionMode::Select;
-            self.selected_object_id = None;
+            self.clear_scene_selection();
             self.dragging_object_id = None;
             self.set_status(
                 "Select mode · choose an object or drag empty space to navigate.",
@@ -2530,6 +2564,7 @@ impl CadApp {
         let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
         let camera_state = self.viewports[index];
         let camera = scene_camera(rect, &self.scene_objects, camera_state);
+        let additive_selection = ui.input(|input| input.modifiers.command);
 
         if response.drag_started_by(egui::PointerButton::Primary)
             && self.interaction_mode == InteractionMode::Select
@@ -2537,7 +2572,12 @@ impl CadApp {
             self.active_view = index;
             if let Some(pointer) = response.interact_pointer_pos() {
                 if let Some(id) = pick_scene_object(&self.scene_objects, pointer, camera) {
-                    self.load_scene_item_into_editor(id);
+                    if additive_selection {
+                        self.selected_object_ids.insert(id);
+                        self.load_scene_item_properties(id);
+                    } else {
+                        self.load_scene_item_into_editor(id);
+                    }
                     self.dragging_object_id = Some(id);
                 } else {
                     self.dragging_object_id = None;
@@ -2556,7 +2596,7 @@ impl CadApp {
                 && self.dragging_object_id.is_some()
             {
                 if let Some(delta) = camera.drag_delta(motion) {
-                    self.move_scene_object(self.dragging_object_id.unwrap(), delta);
+                    self.move_selected_scene_objects(delta);
                 }
             } else {
                 let state = &mut self.viewports[index];
@@ -2585,11 +2625,17 @@ impl CadApp {
                     }
                     InteractionMode::Select => {
                         if let Some(id) = pick_scene_object(&self.scene_objects, pointer, camera) {
-                            self.load_scene_item_into_editor(id);
+                            if additive_selection {
+                                self.toggle_scene_selection(id);
+                            } else {
+                                self.load_scene_item_into_editor(id);
+                            }
                         } else {
-                            self.selected_object_id = None;
-                            self.analysis = None;
-                            self.preview_mesh = None;
+                            if !additive_selection {
+                                self.clear_scene_selection();
+                                self.analysis = None;
+                                self.preview_mesh = None;
+                            }
                         }
                     }
                 }
@@ -2615,7 +2661,7 @@ impl CadApp {
             rect,
             &self.scene_objects,
             camera,
-            self.selected_object_id,
+            &self.selected_object_ids,
             self.interaction_mode,
             self.kind,
             hover_position,
@@ -2710,7 +2756,7 @@ impl CadApp {
                     self.transform.translation_mm = [0.0; 3];
                 }
                 self.interaction_mode = InteractionMode::Place;
-                self.selected_object_id = None;
+                self.clear_scene_selection();
                 self.analysis = None;
                 self.preview_mesh = None;
                 self.set_status(
@@ -2723,20 +2769,21 @@ impl CadApp {
                 return;
             }
             "move" if arguments.len() == 3 => {
-                let Some(id) = self.selected_object_id else {
+                if self.selected_object_ids.is_empty() {
                     self.set_status("Select an object before using Move dx dy dz.", true);
                     return;
-                };
+                }
+                let count = self.selected_object_ids.len();
                 let parsed: Result<Vec<f64>, _> =
                     arguments.iter().map(|value| value.parse()).collect();
                 match parsed {
                     Ok(values) if values.iter().all(|value| value.is_finite()) => {
                         let delta = [values[0], values[1], values[2]];
-                        self.move_scene_object(id, delta);
+                        self.move_selected_scene_objects(delta);
                         self.set_status(
                             format!(
-                                "Moved object {id} by {:.3}, {:.3}, {:.3} mm.",
-                                delta[0], delta[1], delta[2]
+                                "Moved {count} object(s) by {:.3}, {:.3}, {:.3} mm.",
+                                delta[0], delta[1], delta[2],
                             ),
                             false,
                         );
@@ -3269,12 +3316,48 @@ fn scene_camera(
     }
 }
 
+fn translate_scene_item(item: &mut SceneItem, delta_mm: [f64; 3]) -> bool {
+    if delta_mm.iter().all(|delta| delta.abs() <= f64::EPSILON) {
+        return false;
+    }
+    for axis in 0..3 {
+        item.data.model.transform.translation_mm[axis] += delta_mm[axis];
+    }
+    for point in &mut item.mesh.vertices {
+        for axis in 0..3 {
+            point[axis] += delta_mm[axis] as f32;
+        }
+    }
+    if let Some(analysis) = &mut item.analysis {
+        for axis in 0..3 {
+            analysis.bounds_mm[axis] += delta_mm[axis];
+            analysis.bounds_mm[axis + 3] += delta_mm[axis];
+            analysis.center_of_mass_mm[axis] += delta_mm[axis];
+        }
+    }
+    true
+}
+
+fn translate_scene_items(
+    items: &mut [SceneItem],
+    selected_ids: &BTreeSet<u64>,
+    delta_mm: [f64; 3],
+) -> usize {
+    let mut moved = 0;
+    for item in items {
+        if selected_ids.contains(&item.data.id) && translate_scene_item(item, delta_mm) {
+            moved += 1;
+        }
+    }
+    moved
+}
+
 fn draw_scene_preview(
     painter: &egui::Painter,
     rect: egui::Rect,
     objects: &[SceneItem],
     camera: SceneCamera,
-    selected_id: Option<u64>,
+    selected_ids: &BTreeSet<u64>,
     mode: InteractionMode,
     active_kind: PrimitiveKind,
     hover_position: Option<[f64; 3]>,
@@ -3306,7 +3389,7 @@ fn draw_scene_preview(
 
     let mut faces = Vec::new();
     for item in objects {
-        let selected = selected_id == Some(item.data.id);
+        let selected = selected_ids.contains(&item.data.id);
         if item.mesh.faces.is_empty() {
             let points: Vec<_> = item
                 .mesh
@@ -3450,7 +3533,8 @@ fn draw_scene_preview(
             active_kind.display_name()
         )
     } else {
-        "Select · click an object · drag it to move · drag empty space to orbit".to_owned()
+        "Select · Ctrl-click to add/remove · drag to move the selection · empty-space drag orbits"
+            .to_owned()
     };
     painter.text(
         Pos2::new(rect.left() + 12.0, rect.bottom() - 12.0),
@@ -5025,6 +5109,39 @@ mod preview_tests {
         assert!(delta[0] > 0.0);
         assert!(delta[1].abs() < 1e-6);
         assert!(delta[2] > 0.0);
+    }
+
+    #[test]
+    fn group_translation_moves_only_selected_scene_objects() {
+        let mut items = (1..=3)
+            .map(|id| SceneItem {
+                data: SceneObjectData {
+                    id,
+                    model: PrimitiveModel::new(PrimitiveKind::Box, [10.0, 8.0, 6.0]).unwrap(),
+                },
+                mesh: PreviewMesh {
+                    vertices: vec![[0.0, 0.0, 0.0]],
+                    faces: Vec::new(),
+                },
+                analysis: None,
+            })
+            .collect::<Vec<_>>();
+        let selected = BTreeSet::from([1, 3]);
+
+        assert_eq!(
+            translate_scene_items(&mut items, &selected, [2.0, -1.0, 3.0]),
+            2
+        );
+        assert_eq!(
+            items[0].data.model.transform.translation_mm,
+            [2.0, -1.0, 3.0]
+        );
+        assert_eq!(items[0].mesh.vertices[0], [2.0, -1.0, 3.0]);
+        assert_eq!(items[1].data.model.transform.translation_mm, [0.0; 3]);
+        assert_eq!(
+            items[2].data.model.transform.translation_mm,
+            [2.0, -1.0, 3.0]
+        );
     }
 
     #[test]
