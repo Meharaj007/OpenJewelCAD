@@ -100,10 +100,25 @@ struct SelectionDrag {
     additive: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum InteractionMode {
     Select,
     Place,
+    Copy,
+}
+
+#[derive(Clone)]
+struct CopySession {
+    source_objects: Vec<SceneObjectData>,
+    base_point_mm: Option<[f64; 3]>,
+}
+
+#[derive(Default)]
+struct CopyViewportPreview {
+    objects: Vec<SceneItem>,
+    selected_ids: BTreeSet<u64>,
+    base_point_mm: Option<[f64; 3]>,
+    target_point_mm: Option<[f64; 3]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -284,6 +299,7 @@ struct CadApp {
     selected_object_id: Option<u64>,
     selected_object_ids: BTreeSet<u64>,
     interaction_mode: InteractionMode,
+    copy_session: Option<CopySession>,
     dragging_object_id: Option<u64>,
     dragging_gumball_handle: Option<GumballHandle>,
     gumball_mode: GumballMode,
@@ -375,6 +391,7 @@ impl CadApp {
             selected_object_id: None,
             selected_object_ids: BTreeSet::new(),
             interaction_mode: InteractionMode::Select,
+            copy_session: None,
             dragging_object_id: None,
             dragging_gumball_handle: None,
             gumball_mode: GumballMode::Move,
@@ -444,6 +461,7 @@ impl CadApp {
     fn new_project(&mut self) {
         self.scene_objects.clear();
         self.next_object_id = 1;
+        self.copy_session = None;
         self.clear_scene_history();
         self.selection_drag = None;
         self.clear_scene_selection();
@@ -606,6 +624,7 @@ impl CadApp {
                 self.clear_scene_history();
                 self.selection_drag = None;
                 self.next_object_id = document.next_object_id;
+                self.copy_session = None;
                 self.clear_scene_selection();
                 self.interaction_mode = InteractionMode::Select;
                 self.dragging_object_id = None;
@@ -652,6 +671,7 @@ impl CadApp {
                 self.next_object_id = 1;
                 self.clear_scene_history();
                 self.selection_drag = None;
+                self.copy_session = None;
                 self.clear_scene_selection();
                 self.interaction_mode = InteractionMode::Select;
                 self.dragging_object_id = None;
@@ -986,6 +1006,7 @@ impl CadApp {
             return;
         };
         let model = data.model;
+        self.copy_session = None;
         self.selected_object_id = Some(id);
         self.interaction_mode = InteractionMode::Select;
         self.dragging_object_id = None;
@@ -1148,7 +1169,22 @@ impl CadApp {
             self.set_status("Select one or more objects before copying.", true);
             return;
         }
-        if self.scene_objects.len().saturating_add(selected.len()) > super::MAX_SCENE_OBJECTS {
+        self.copy_session = None;
+        self.interaction_mode = InteractionMode::Select;
+        self.append_scene_copies(&selected, delta_mm, true);
+    }
+
+    fn append_scene_copies(
+        &mut self,
+        sources: &[SceneObjectData],
+        delta_mm: [f64; 3],
+        select_copies: bool,
+    ) -> bool {
+        if sources.is_empty() {
+            self.set_status("Select one or more objects before copying.", true);
+            return false;
+        }
+        if self.scene_objects.len().saturating_add(sources.len()) > super::MAX_SCENE_OBJECTS {
             self.set_status(
                 format!(
                     "Copy would exceed the project limit of {} objects.",
@@ -1156,18 +1192,18 @@ impl CadApp {
                 ),
                 true,
             );
-            return;
+            return false;
         }
         let (copies, next_object_id) =
-            match duplicate_scene_object_data(&selected, self.next_object_id, delta_mm) {
+            match duplicate_scene_object_data(sources, self.next_object_id, delta_mm) {
                 Ok(result) => result,
                 Err(error) => {
                     self.set_status(format!("Could not copy selection: {error}"), true);
-                    return;
+                    return false;
                 }
             };
         if copies.is_empty() {
-            return;
+            return false;
         }
 
         let count = copies.len();
@@ -1177,17 +1213,111 @@ impl CadApp {
         self.scene_objects
             .extend(copies.iter().copied().map(scene_item_from_model));
         self.next_object_id = next_object_id;
-        self.selected_object_ids = copies.iter().map(|object| object.id).collect();
-        if let Some(first_id) = copies.first().map(|object| object.id) {
-            self.load_scene_item_properties(first_id);
+        if select_copies {
+            self.selected_object_ids = copies.iter().map(|object| object.id).collect();
+            if let Some(first_id) = copies.first().map(|object| object.id) {
+                self.load_scene_item_properties(first_id);
+            }
+            self.set_status(
+                format!(
+                    "Copied {count} object(s) by {:.3}, {:.3}, {:.3} mm.",
+                    delta_mm[0], delta_mm[1], delta_mm[2]
+                ),
+                false,
+            );
+        } else {
+            self.set_status(
+                format!(
+                    "Placed {count} copied object(s) · click another target or press Esc to finish."
+                ),
+                false,
+            );
         }
+        true
+    }
+
+    fn begin_interactive_copy(&mut self) {
+        let source_objects: Vec<_> = self
+            .scene_objects
+            .iter()
+            .filter(|item| self.selected_object_ids.contains(&item.data.id))
+            .map(|item| item.data)
+            .collect();
+        if source_objects.is_empty() {
+            self.set_status("Select one or more objects before starting Copy.", true);
+            return;
+        }
+        self.cancel_gumball_transform();
+        self.selection_drag = None;
+        self.copy_session = Some(CopySession {
+            source_objects,
+            base_point_mm: None,
+        });
+        self.interaction_mode = InteractionMode::Copy;
         self.set_status(
-            format!(
-                "Copied {count} object(s) by {:.3}, {:.3}, {:.3} mm.",
-                delta_mm[0], delta_mm[1], delta_mm[2]
-            ),
+            "Copy · click a base point, then click target points to place copies. Esc finishes.",
             false,
         );
+    }
+
+    fn finish_interactive_copy(&mut self) {
+        self.copy_session = None;
+        self.interaction_mode = InteractionMode::Select;
+        self.set_status("Copy finished · source objects remain selected.", false);
+    }
+
+    fn handle_copy_viewport_click(&mut self, point_mm: [f64; 3]) {
+        let Some(session) = self.copy_session.as_mut() else {
+            self.interaction_mode = InteractionMode::Select;
+            return;
+        };
+        if let Some(base_point_mm) = session.base_point_mm {
+            let delta_mm = std::array::from_fn(|axis| point_mm[axis] - base_point_mm[axis]);
+            let source_objects = session.source_objects.clone();
+            self.append_scene_copies(&source_objects, delta_mm, false);
+        } else {
+            session.base_point_mm = Some(point_mm);
+            self.set_status(
+                format!(
+                    "Copy base set at {:.2}, {:.2}, {:.2} mm · click a target; keep clicking to repeat.",
+                    point_mm[0], point_mm[1], point_mm[2]
+                ),
+                false,
+            );
+        }
+    }
+
+    fn copy_viewport_preview(&self, target: Option<SnappedPoint>) -> CopyViewportPreview {
+        let Some(session) = &self.copy_session else {
+            return CopyViewportPreview::default();
+        };
+        let base_point_mm = session.base_point_mm;
+        let target_point_mm = target.map(|point| point.position_mm);
+        let mut preview = CopyViewportPreview {
+            base_point_mm,
+            target_point_mm,
+            ..Default::default()
+        };
+        let (Some(base), Some(target)) = (base_point_mm, target_point_mm) else {
+            return preview;
+        };
+        let delta_mm = std::array::from_fn(|axis| target[axis] - base[axis]);
+        for (index, source) in session.source_objects.iter().enumerate() {
+            let Some(mut item) = self
+                .scene_objects
+                .iter()
+                .find(|item| item.data.id == source.id)
+                .cloned()
+            else {
+                continue;
+            };
+            let preview_id = u64::MAX.saturating_sub(index as u64);
+            item.data.id = preview_id;
+            translate_scene_item(&mut item, delta_mm);
+            preview.selected_ids.insert(preview_id);
+            preview.objects.push(item);
+        }
+        preview
     }
 
     fn default_copy_delta_mm(&self) -> [f64; 3] {
@@ -2972,6 +3102,7 @@ impl CadApp {
     }
 
     fn select_tool_kind(&mut self, kind: PrimitiveKind) {
+        self.copy_session = None;
         let previous_kind = self.kind;
         if previous_kind == kind {
             if self.selected_object_id.is_some() {
@@ -3220,6 +3351,14 @@ impl CadApp {
                         GumballMode::Scale => "Select · drag a colored handle to scale",
                     },
                     InteractionMode::Place => "Place · click canvas to add another",
+                    InteractionMode::Copy => match self
+                        .copy_session
+                        .as_ref()
+                        .and_then(|session| session.base_point_mm)
+                    {
+                        Some(_) => "Copy · click target points to repeat · Esc to finish",
+                        None => "Copy · click a base point",
+                    },
                 })
                 .small()
                 .color(Color32::GRAY),
@@ -3241,6 +3380,7 @@ impl CadApp {
                     .selectable_label(self.interaction_mode == InteractionMode::Place, "Place")
                     .clicked()
                 {
+                    self.copy_session = None;
                     if self.selected_object_id.is_some() {
                         self.transform.translation_mm = [0.0; 3];
                     }
@@ -3250,9 +3390,19 @@ impl CadApp {
                     self.preview_mesh = None;
                 }
                 if ui
+                    .selectable_label(self.interaction_mode == InteractionMode::Copy, "Copy")
+                    .on_hover_text(
+                        "Select objects, then set a base point and click one or more target points",
+                    )
+                    .clicked()
+                {
+                    self.begin_interactive_copy();
+                }
+                if ui
                     .selectable_label(self.interaction_mode == InteractionMode::Select, "Select")
                     .clicked()
                 {
+                    self.copy_session = None;
                     self.interaction_mode = InteractionMode::Select;
                     self.clear_scene_selection();
                     self.analysis = None;
@@ -3330,15 +3480,19 @@ impl CadApp {
         });
         ui.add_space(6.0);
         if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
-            self.cancel_gumball_transform();
-            self.selection_drag = None;
-            self.interaction_mode = InteractionMode::Select;
-            self.clear_scene_selection();
-            self.dragging_object_id = None;
-            self.set_status(
-                "Select mode · choose an object or drag empty space to navigate.",
-                false,
-            );
+            if self.interaction_mode == InteractionMode::Copy {
+                self.finish_interactive_copy();
+            } else {
+                self.cancel_gumball_transform();
+                self.selection_drag = None;
+                self.interaction_mode = InteractionMode::Select;
+                self.clear_scene_selection();
+                self.dragging_object_id = None;
+                self.set_status(
+                    "Select mode · choose an object or drag empty space to navigate.",
+                    false,
+                );
+            }
         }
         self.show_viewport_layout(ui);
     }
@@ -3624,6 +3778,23 @@ impl CadApp {
                             );
                         }
                     }
+                    InteractionMode::Copy => {
+                        if let Some(snapped) = snapped_placement_point(
+                            pointer,
+                            camera,
+                            &self.scene_objects,
+                            self.grid_snap_enabled,
+                            self.curve_snap_enabled,
+                            self.grid_snap_spacing_mm,
+                        ) {
+                            self.handle_copy_viewport_click(snapped.position_mm);
+                        } else {
+                            self.set_status(
+                                "Could not map this click onto the active construction plane.",
+                                true,
+                            );
+                        }
+                    }
                     InteractionMode::Select => {
                         if let Some(id) = pick_scene_object(&self.scene_objects, pointer, camera) {
                             if additive_selection {
@@ -3649,21 +3820,25 @@ impl CadApp {
                     (self.viewports[index].zoom * (scroll * 0.0015).exp()).clamp(0.4, 1.6);
             }
         }
-        let hover_position =
-            if response.hovered() && self.interaction_mode == InteractionMode::Place {
-                response.interact_pointer_pos().and_then(|pointer| {
-                    snapped_placement_point(
-                        pointer,
-                        camera,
-                        &self.scene_objects,
-                        self.grid_snap_enabled,
-                        self.curve_snap_enabled,
-                        self.grid_snap_spacing_mm,
-                    )
-                })
-            } else {
-                None
-            };
+        let hover_position = if response.hovered()
+            && matches!(
+                self.interaction_mode,
+                InteractionMode::Place | InteractionMode::Copy
+            ) {
+            response.interact_pointer_pos().and_then(|pointer| {
+                snapped_placement_point(
+                    pointer,
+                    camera,
+                    &self.scene_objects,
+                    self.grid_snap_enabled,
+                    self.curve_snap_enabled,
+                    self.grid_snap_spacing_mm,
+                )
+            })
+        } else {
+            None
+        };
+        let copy_preview = self.copy_viewport_preview(hover_position);
         let painter = ui.painter().with_clip_rect(rect);
         draw_scene_preview(
             &painter,
@@ -3676,6 +3851,7 @@ impl CadApp {
             hover_position,
             self.wireframe,
             self.grid_snap_enabled.then_some(self.grid_snap_spacing_mm),
+            &copy_preview,
         );
         if self.interaction_mode == InteractionMode::Select {
             if let Some(origin) =
@@ -3804,6 +3980,7 @@ impl CadApp {
                 return;
             }
             "select" if arguments.is_empty() => {
+                self.copy_session = None;
                 self.interaction_mode = InteractionMode::Select;
                 self.cancel_gumball_transform();
                 self.set_status(
@@ -3827,6 +4004,7 @@ impl CadApp {
                 return;
             }
             "place" if arguments.is_empty() => {
+                self.copy_session = None;
                 if self.selected_object_id.is_some() {
                     self.transform.translation_mm = [0.0; 3];
                 }
@@ -3845,7 +4023,7 @@ impl CadApp {
                 return;
             }
             "copy" if arguments.is_empty() => {
-                self.duplicate_selected_scene_objects(self.default_copy_delta_mm());
+                self.begin_interactive_copy();
                 return;
             }
             "copy" if arguments.len() == 3 => {
@@ -3860,7 +4038,10 @@ impl CadApp {
                 return;
             }
             "copy" => {
-                self.set_status("Use Copy dx dy dz, or Copy for the default offset.", true);
+                self.set_status(
+                    "Use Copy for base-point mode, Copy dx dy dz for an exact offset, or Ctrl+D for a quick copy.",
+                    true,
+                );
                 return;
             }
             "move" if arguments.len() == 3 => {
@@ -5467,6 +5648,7 @@ fn draw_scene_preview(
     hover_position: Option<SnappedPoint>,
     wireframe: bool,
     grid_snap_spacing_mm: Option<f64>,
+    copy_preview: &CopyViewportPreview,
 ) {
     painter.rect_filled(
         rect,
@@ -5476,8 +5658,13 @@ fn draw_scene_preview(
     draw_construction_grid(painter, rect, camera, grid_snap_spacing_mm);
 
     let mut faces = Vec::new();
-    for item in objects {
-        let selected = selected_ids.contains(&item.data.id);
+    for (item, ghost) in objects
+        .iter()
+        .map(|item| (item, false))
+        .chain(copy_preview.objects.iter().map(|item| (item, true)))
+    {
+        let selected = selected_ids.contains(&item.data.id)
+            || copy_preview.selected_ids.contains(&item.data.id);
         if item.mesh.faces.is_empty() {
             let points: Vec<_> = item
                 .mesh
@@ -5499,8 +5686,10 @@ fn draw_scene_preview(
                 points.len().saturating_sub(1)
             };
             let stroke = Stroke::new(
-                if selected { 2.8 } else { 2.0 },
-                if selected {
+                if selected || ghost { 2.8 } else { 2.0 },
+                if ghost {
+                    Color32::from_rgb(91, 183, 224)
+                } else if selected {
                     ACCENT
                 } else {
                     Color32::from_rgb(99, 210, 193)
@@ -5541,16 +5730,19 @@ fn draw_scene_preview(
                 face.normal,
                 selected,
                 item.data.model.kind == PrimitiveKind::RoundBrilliant,
+                ghost,
             ));
         }
     }
     faces.sort_by(|left, right| left.0.total_cmp(&right.0));
     let light = normalize([0.45, -0.6, 0.8]);
-    for (_, points, normal, selected, gemstone) in faces {
+    for (_, points, normal, selected, gemstone, ghost) in faces {
         if wireframe {
             let stroke = Stroke::new(
-                if selected { 2.1 } else { 1.1 },
-                if selected {
+                if selected || ghost { 2.1 } else { 1.1 },
+                if ghost {
+                    Color32::from_rgb(91, 183, 224)
+                } else if selected {
                     ACCENT
                 } else {
                     Color32::from_rgb(226, 183, 112)
@@ -5561,7 +5753,9 @@ fn draw_scene_preview(
             }
         } else {
             let brightness = 0.50 + 0.50 * dot(normal, light).max(0.0);
-            let base = if selected {
+            let base = if ghost {
+                [48, 133, 176]
+            } else if selected {
                 [62, 168, 151]
             } else if gemstone {
                 [91, 177, 204]
@@ -5570,10 +5764,21 @@ fn draw_scene_preview(
             };
             painter.add(Shape::convex_polygon(
                 points,
-                shade(base, brightness),
+                if ghost {
+                    Color32::from_rgba_unmultiplied(
+                        (base[0] as f32 * brightness).clamp(0.0, 255.0) as u8,
+                        (base[1] as f32 * brightness).clamp(0.0, 255.0) as u8,
+                        (base[2] as f32 * brightness).clamp(0.0, 255.0) as u8,
+                        120,
+                    )
+                } else {
+                    shade(base, brightness)
+                },
                 Stroke::new(
-                    if selected { 1.8 } else { 1.0 },
-                    if selected {
+                    if selected || ghost { 1.8 } else { 1.0 },
+                    if ghost {
+                        Color32::from_rgb(164, 220, 247)
+                    } else if selected {
                         Color32::from_rgb(171, 251, 230)
                     } else {
                         Color32::from_rgb(50, 39, 28)
@@ -5583,13 +5788,33 @@ fn draw_scene_preview(
         }
     }
 
-    if objects.is_empty() {
+    if objects.is_empty() && copy_preview.objects.is_empty() {
         painter.text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
             "Blank canvas\nChoose a tool, then click the viewport to place it",
             egui::FontId::proportional(18.0),
             Color32::from_rgb(156, 169, 184),
+        );
+    }
+    if let (Some(base), Some(target)) = (copy_preview.base_point_mm, copy_preview.target_point_mm) {
+        let base = camera.project(base.map(|value| value as f32)).position;
+        let target = camera.project(target.map(|value| value as f32)).position;
+        let difference = target - base;
+        let dash_count = (difference.length() / 10.0).ceil().clamp(1.0, 64.0) as usize;
+        for index in (0..dash_count).step_by(2) {
+            let start = difference * (index as f32 / dash_count as f32);
+            let end = difference * ((index + 1).min(dash_count) as f32 / dash_count as f32);
+            painter.line_segment(
+                [base + start, base + end],
+                Stroke::new(1.4, Color32::from_rgb(91, 183, 224)),
+            );
+        }
+        painter.circle_filled(base, 3.5, Color32::from_rgb(255, 194, 94));
+        painter.circle_stroke(
+            target,
+            5.0,
+            Stroke::new(1.5, Color32::from_rgb(91, 183, 224)),
         );
     }
     if let Some(snapped) = hover_position {
@@ -5621,7 +5846,15 @@ fn draw_scene_preview(
             egui::Align2::LEFT_BOTTOM,
             format!(
                 "{} · {:.2}, {:.2} mm{snap_label}",
-                active_kind.display_name(),
+                if mode == InteractionMode::Copy {
+                    if copy_preview.base_point_mm.is_some() {
+                        "Copy target"
+                    } else {
+                        "Copy base"
+                    }
+                } else {
+                    active_kind.display_name()
+                },
                 snapped.position_mm[0],
                 snapped.position_mm[1]
             ),
@@ -5629,13 +5862,18 @@ fn draw_scene_preview(
             snap_color,
         );
     }
-    let instruction = if mode == InteractionMode::Place {
-        format!(
+    let instruction = match mode {
+        InteractionMode::Place => format!(
             "Place {} · click to add · Esc to select · right-drag to orbit",
             active_kind.display_name()
-        )
-    } else {
-        "Select · drag empty space to box-select · Shift/Ctrl adds · right-drag orbits".to_owned()
+        ),
+        InteractionMode::Copy => {
+            "Copy · click base, then target · click again to repeat · Esc to finish".to_owned()
+        }
+        InteractionMode::Select => {
+            "Select · drag empty space to box-select · Shift/Ctrl adds · right-drag orbits"
+                .to_owned()
+        }
     };
     painter.text(
         Pos2::new(rect.left() + 12.0, rect.bottom() - 12.0),
@@ -7964,6 +8202,106 @@ mod preview_tests {
             SceneDocument::parse(&document.serialize().unwrap()).unwrap(),
             document
         );
+    }
+
+    #[test]
+    fn interactive_copy_uses_base_and_repeat_targets_with_live_preview_and_undo() {
+        let mirrored = PrimitiveModel::new(PrimitiveKind::Box, [8.0, 6.0, 2.0])
+            .unwrap()
+            .with_transform(TransformParams {
+                translation_mm: [1.0, 2.0, 3.0],
+                mirror_axes: [true, false, false],
+                ..TransformParams::IDENTITY
+            })
+            .unwrap();
+        let sphere = PrimitiveModel::new(PrimitiveKind::Sphere, [3.0, 0.0, 0.0])
+            .unwrap()
+            .with_transform(TransformParams {
+                translation_mm: [10.0, 0.0, 0.0],
+                ..TransformParams::IDENTITY
+            })
+            .unwrap();
+        let mut app = CadApp::new();
+        app.scene_objects = vec![
+            scene_item_from_model(SceneObjectData {
+                id: 1,
+                model: mirrored,
+            }),
+            scene_item_from_model(SceneObjectData {
+                id: 2,
+                model: sphere,
+            }),
+        ];
+        app.next_object_id = 3;
+        app.selected_object_id = Some(1);
+        app.selected_object_ids = BTreeSet::from([1, 2]);
+
+        app.run_editor_command("Copy");
+        assert_eq!(app.interaction_mode, InteractionMode::Copy);
+        assert_eq!(app.scene_objects.len(), 2);
+        app.handle_copy_viewport_click([0.0, 0.0, 0.0]);
+        assert_eq!(app.scene_objects.len(), 2);
+
+        let preview = app.copy_viewport_preview(Some(SnappedPoint {
+            position_mm: [3.0, -1.0, 2.0],
+            kind: SnapKind::Grid,
+        }));
+        assert_eq!(preview.objects.len(), 2);
+        assert_eq!(preview.base_point_mm, Some([0.0, 0.0, 0.0]));
+        assert_eq!(preview.target_point_mm, Some([3.0, -1.0, 2.0]));
+        assert_eq!(
+            preview.objects[0].data.model.transform.translation_mm,
+            [-2.0, 1.0, 5.0]
+        );
+        assert_eq!(
+            app.scene_objects.len(),
+            2,
+            "preview leaves the source scene untouched"
+        );
+
+        app.handle_copy_viewport_click([3.0, -1.0, 2.0]);
+        app.handle_copy_viewport_click([1.0, 2.0, 3.0]);
+        assert_eq!(app.scene_objects.len(), 6);
+        assert_eq!(
+            app.undo_stack.len(),
+            2,
+            "each target is one undoable placement"
+        );
+        assert_eq!(app.selected_object_ids, BTreeSet::from([1, 2]));
+        assert_eq!(
+            app.scene_objects[2].data.model.transform.translation_mm,
+            [-2.0, 1.0, 5.0]
+        );
+        assert_eq!(
+            app.scene_objects[3].data.model.transform.translation_mm,
+            [13.0, -1.0, 2.0]
+        );
+        assert_eq!(
+            app.scene_objects[4].data.model.transform.translation_mm,
+            [0.0, 4.0, 6.0]
+        );
+        assert_eq!(
+            app.scene_objects[5].data.model.transform.translation_mm,
+            [11.0, 2.0, 3.0]
+        );
+        assert_eq!(app.interaction_mode, InteractionMode::Copy);
+
+        app.undo_scene_edit();
+        assert_eq!(app.scene_objects.len(), 4);
+        app.redo_scene_edit();
+        assert_eq!(app.scene_objects.len(), 6);
+
+        let document = SceneDocument {
+            next_object_id: app.next_object_id,
+            objects: app.scene_objects.iter().map(|item| item.data).collect(),
+        };
+        assert_eq!(
+            SceneDocument::parse(&document.serialize().unwrap()).unwrap(),
+            document
+        );
+        app.finish_interactive_copy();
+        assert_eq!(app.interaction_mode, InteractionMode::Select);
+        assert_eq!(app.selected_object_ids, BTreeSet::from([1, 2]));
     }
 
     #[test]

@@ -323,8 +323,8 @@ Record accepted decisions here. Proposed items remain open until reviewed; do no
 
 ## TD-041 — Copy selected scene objects
 
-- **Status:** Implemented for single and group copies with typed offsets
-- **Decision:** Add `Copy dx dy dz`, a Duplicate button, and Ctrl+D. Copies retain each source feature's parameters and transforms, receive new stable IDs, and are offset in visible world coordinates, including mirrored models. A group copy is appended and stored as one undoable scene edit; the new copies become the active selection and persist in the normal scene save format.
-- **Reason:** Designers need to repeat and arrange stones, prongs, and related parts while keeping each copy independently editable.
-- **Trade-off:** Ctrl+D uses a 1 mm world-X offset, or the active grid spacing if larger; users can enter a precise vector with `Copy dx dy dz`. Copy does not provide Rhino's interactive base-point/target-point mode yet.
-- **Validation:** CLI UI tests cover mirrored world offsets, group selection, one-step undo/redo, stable IDs, and scene serialization round-trip; all CLI tests and the Windows Release build are run.
+- **Status:** Implemented for interactive base-point copies, repeated targets, and quick offset copies
+- **Decision:** `Copy` starts a viewport command: the first click sets the base point and later clicks place copies at target points until Escape. A translated ghost and base-to-target guide preview the placement. Each target appends a group copy with new stable IDs as one undoable scene edit; copies retain their source parameters and transforms and persist in the normal scene save format. `Copy dx dy dz`, the Duplicate button, and Ctrl+D remain quick-copy options.
+- **Reason:** Designers need both point-driven placement and quick repeat copies for stones, prongs, and related parts while keeping each copy independently editable.
+- **Trade-off:** Ctrl+D uses a 1 mm world-X offset, or the active grid spacing if larger; users can enter a precise vector with `Copy dx dy dz`. Interactive base and target points use the active viewport's construction plane and its enabled grid or curve-vertex snaps.
+- **Validation:** CLI UI tests cover mirrored offsets, live non-mutating preview, repeated group placements, per-placement undo/redo, stable IDs, and scene serialization round-trip; the CLI test suite and Windows Release build are run.
