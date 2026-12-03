@@ -246,15 +246,15 @@ Record accepted decisions here. Proposed items remain open until reviewed; do no
 - **Status:** Implemented for the initial scene editor
 - **Decision:** Support single-view and four-view layouts with independent camera, zoom, and pan state for Top, Front, Right, and Perspective views. Place new objects on each view's construction plane and move selected objects along that view's axes.
 - **Reason:** Orthographic views make positioning and dimension checks practical while keeping a perspective view available for overall shape inspection.
-- **Trade-off:** View layout and camera state are currently session settings; there is no layer system, window selection, gumball, or saved per-project viewport arrangement.
+- **Trade-off:** View layout and camera state are currently session settings; there is no layer system, rotation/scale gumball, or saved per-project viewport arrangement.
 - **Validation:** Rust tests cover front/right construction-plane mapping and front-view movement; all CLI tests and a Windows Release build passed. A live four-view visual walkthrough remains to be completed.
 
 ## TD-032 — Support group selection and transforms
 
-- **Status:** Implemented for click selection
-- **Decision:** Keep one active object for property editing and measurement, while storing a set of selected object IDs for viewport highlighting and group movement. Ctrl-click toggles membership in the viewport or object list. Dragging or the `Move dx dy dz` command translates the whole selection.
+- **Status:** Implemented for click, window, and crossing selection
+- **Decision:** Keep one active object for property editing and measurement, while storing a set of selected object IDs for viewport highlighting and group movement. Shift/Ctrl-click toggles membership; left-to-right box drags select fully enclosed objects and right-to-left drags select crossing geometry. Dragging or the `Move dx dy dz` command translates the whole selection.
 - **Reason:** Designers routinely position related stones, prongs, and setting parts together while retaining per-object parametric properties.
-- **Trade-off:** Selection is click-based and the gumball currently constrains translation to world X/Y/Z; box selection and gumball rotation/scale remain unimplemented.
+- **Trade-off:** The move gumball currently constrains translation to world X/Y/Z; lasso selection and gumball rotation/scale remain unimplemented.
 - **Validation:** Rust tests verify that group translation updates every selected object's saved transform and preview coordinates while leaving unselected objects unchanged; the full CLI suite is run for this change.
 
 ## TD-033 — Add a world-axis move gumball
@@ -262,7 +262,7 @@ Record accepted decisions here. Proposed items remain open until reviewed; do no
 - **Status:** Implemented for single and group translation
 - **Decision:** Show color-coded world X, Y, and Z move handles at the average transform origin of the selected objects in each viewport. Dragging a handle projects pointer motion onto that axis and translates the entire selection; free dragging and numeric movement remain available.
 - **Reason:** Axis-constrained viewport movement makes precise object placement direct and familiar to CAD users.
-- **Trade-off:** This gumball only translates. Rotation, scaling, plane handles, snapping, and box selection remain future work.
+- **Trade-off:** This gumball only translates. Rotation, scaling, plane handles, snapping, and lasso selection remain future work.
 - **Validation:** UI geometry tests cover visible-axis picking, axis-constrained screen-to-world deltas, and hidden axes; the full CLI test suite and Release build are run.
 
 ## TD-034 — Add bounded session undo/redo for scene edits
@@ -272,3 +272,11 @@ Record accepted decisions here. Proposed items remain open until reviewed; do no
 - **Reason:** CAD users need to recover from common editing mistakes without restarting a scene, while keeping undo responsive for group moves.
 - **Trade-off:** History is session-only and does not yet cover every property edit or persist with the project. A full transaction/feature-history system remains a separate architecture milestone.
 - **Validation:** Rust tests cover reversible group translations and scene-command application; all CLI tests and the Windows Release build are run.
+
+## TD-035 — Add CAD-style window and crossing selection
+
+- **Status:** Implemented for viewport object selection
+- **Decision:** A primary drag on empty canvas selects fully enclosed projected geometry when dragged left-to-right and crossing geometry when dragged right-to-left. Shift/Ctrl makes either box or click selection additive. Primary dragging on an object or move gumball remains a transform; secondary dragging orbits, and middle dragging pans. Escape cancels a marquee or leaves placement mode.
+- **Reason:** Window and crossing selection are familiar CAD workflows for building a multi-object selection directly in the viewport.
+- **Trade-off:** Selection uses the projected tessellated geometry; lasso selection, topology-level selection, and layer filters remain future work.
+- **Validation:** UI geometry tests cover full containment, crossing intersection, and existing scene picking; all CLI tests and the Windows Release build are run.

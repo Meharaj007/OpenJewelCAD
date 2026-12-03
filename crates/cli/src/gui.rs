@@ -93,6 +93,13 @@ impl ViewportCameraState {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SelectionDrag {
+    view_index: usize,
+    start: Pos2,
+    additive: bool,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InteractionMode {
     Select,
@@ -189,6 +196,7 @@ struct CadApp {
     pending_drag_start: Option<Vec<(u64, [f64; 3])>>,
     undo_stack: Vec<SceneEdit>,
     redo_stack: Vec<SceneEdit>,
+    selection_drag: Option<SelectionDrag>,
     kind: PrimitiveKind,
     parameters_mm: [f64; 3],
     profile: PolygonProfile,
@@ -274,6 +282,7 @@ impl CadApp {
             pending_drag_start: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            selection_drag: None,
             kind: PrimitiveKind::Box,
             parameters_mm: PrimitiveKind::Box.defaults(),
             profile: PolygonProfile::default(),
@@ -333,6 +342,7 @@ impl CadApp {
         self.scene_objects.clear();
         self.next_object_id = 1;
         self.clear_scene_history();
+        self.selection_drag = None;
         self.clear_scene_selection();
         self.interaction_mode = InteractionMode::Select;
         self.dragging_object_id = None;
@@ -482,6 +492,7 @@ impl CadApp {
                     .map(scene_item_from_model)
                     .collect();
                 self.clear_scene_history();
+                self.selection_drag = None;
                 self.next_object_id = document.next_object_id;
                 self.clear_scene_selection();
                 self.interaction_mode = InteractionMode::Select;
@@ -527,6 +538,7 @@ impl CadApp {
                 self.scene_objects.clear();
                 self.next_object_id = 1;
                 self.clear_scene_history();
+                self.selection_drag = None;
                 self.clear_scene_selection();
                 self.interaction_mode = InteractionMode::Select;
                 self.dragging_object_id = None;
@@ -1069,6 +1081,22 @@ impl eframe::App for CadApp {
             self.request_new_project();
         }
         if self.page == AppPage::Editor
+            && !self.new_project_confirm_open
+            && !self.command_palette_open
+            && ui.input(|input| input.key_pressed(egui::Key::Escape))
+        {
+            if self.selection_drag.take().is_some() {
+                self.set_status("Selection cancelled.", false);
+            } else if self.interaction_mode == InteractionMode::Place {
+                self.interaction_mode = InteractionMode::Select;
+                self.clear_scene_selection();
+                self.set_status(
+                    "Select mode · click or drag empty space to select objects.",
+                    false,
+                );
+            }
+        }
+        if self.page == AppPage::Editor
             && ui.input(|input| input.modifiers.command && input.key_pressed(egui::Key::K))
         {
             self.command_palette_open = true;
@@ -1558,7 +1586,7 @@ impl CadApp {
                     self.selected_object_ids.len()
                 ));
                 ui.label(
-                    egui::RichText::new("Ctrl-click to add or remove objects from selection")
+                    egui::RichText::new("Click or drag a box · Shift/Ctrl adds to selection")
                         .small()
                         .color(Color32::GRAY),
                 );
@@ -2714,7 +2742,9 @@ impl CadApp {
             ui.heading("Viewport");
             ui.label(
                 egui::RichText::new(match self.interaction_mode {
-                    InteractionMode::Select => "Select · drag object or use X/Y/Z gumball",
+                    InteractionMode::Select => {
+                        "Select · click or box-select; drag object or gumball to move"
+                    }
                     InteractionMode::Place => "Place · click canvas to add another",
                 })
                 .small()
@@ -2864,13 +2894,17 @@ impl CadApp {
         let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
         let camera_state = self.viewports[index];
         let camera = scene_camera(rect, &self.scene_objects, camera_state);
-        let additive_selection = ui.input(|input| input.modifiers.command);
+        let additive_selection = ui.input(|input| input.modifiers.command || input.modifiers.shift);
 
         if response.drag_started_by(egui::PointerButton::Primary)
             && self.interaction_mode == InteractionMode::Select
         {
             self.active_view = index;
-            if let Some(pointer) = response.interact_pointer_pos() {
+            self.selection_drag = None;
+            let press_position = ui
+                .input(|input| input.pointer.press_origin())
+                .or_else(|| response.interact_pointer_pos());
+            if let Some(pointer) = press_position {
                 let gizmo_axis =
                     scene_selection_origin(&self.scene_objects, &self.selected_object_ids)
                         .and_then(|origin| gumball_axis_at(camera, origin, pointer));
@@ -2893,6 +2927,11 @@ impl CadApp {
                 } else {
                     self.dragging_gumball_axis = None;
                     self.dragging_object_id = None;
+                    self.selection_drag = Some(SelectionDrag {
+                        view_index: index,
+                        start: pointer,
+                        additive: additive_selection,
+                    });
                 }
                 if self.dragging_object_id.is_some() || self.dragging_gumball_axis.is_some() {
                     self.start_scene_drag();
@@ -2924,7 +2963,14 @@ impl CadApp {
                 if let Some(delta) = camera.drag_delta(motion) {
                     self.move_selected_scene_objects(delta);
                 }
-            } else {
+            } else if response.dragged_by(egui::PointerButton::Primary)
+                && self.interaction_mode == InteractionMode::Select
+                && self
+                    .selection_drag
+                    .is_some_and(|drag| drag.view_index == index)
+            {
+                // Apply the selection only when the drag ends.
+            } else if response.dragged_by(egui::PointerButton::Secondary) {
                 let state = &mut self.viewports[index];
                 state.yaw += motion.x * 0.012;
                 state.elevation = (state.elevation + motion.y * 0.010).clamp(-1.55, 1.55);
@@ -2933,6 +2979,14 @@ impl CadApp {
             }
         }
         if response.drag_stopped_by(egui::PointerButton::Primary) {
+            if let Some(drag) = self.selection_drag.filter(|drag| drag.view_index == index) {
+                let end = ui
+                    .input(|input| input.pointer.interact_pos())
+                    .or_else(|| response.interact_pointer_pos())
+                    .unwrap_or(drag.start);
+                self.finish_window_selection(drag, end, camera);
+                self.selection_drag = None;
+            }
             self.finish_scene_drag();
             self.dragging_object_id = None;
             self.dragging_gumball_axis = None;
@@ -3003,6 +3057,55 @@ impl CadApp {
                 draw_gumball(&painter, camera, origin);
             }
         }
+        if let Some(drag) = self.selection_drag.filter(|drag| drag.view_index == index) {
+            if let Some(end) = ui
+                .input(|input| input.pointer.interact_pos())
+                .or_else(|| response.interact_pointer_pos())
+            {
+                draw_selection_marquee(&painter, drag.start, end);
+            }
+        }
+    }
+
+    fn finish_window_selection(&mut self, drag: SelectionDrag, end: Pos2, camera: SceneCamera) {
+        let selection_rect = egui::Rect::from_two_pos(drag.start, end);
+        if selection_rect.width() < 2.0 || selection_rect.height() < 2.0 {
+            return;
+        }
+        let window_select = end.x >= drag.start.x;
+        let selected = select_scene_objects_in_rect(
+            &self.scene_objects,
+            camera,
+            selection_rect,
+            window_select,
+        );
+        if !drag.additive {
+            self.clear_scene_selection();
+        }
+        self.selected_object_ids.extend(selected);
+        if let Some(id) = self
+            .selected_object_id
+            .filter(|id| self.selected_object_ids.contains(id))
+            .or_else(|| {
+                self.scene_objects
+                    .iter()
+                    .find(|item| self.selected_object_ids.contains(&item.data.id))
+                    .map(|item| item.data.id)
+            })
+        {
+            self.load_scene_item_properties(id);
+        } else {
+            self.selected_object_id = None;
+            self.reset_editor_tool();
+        }
+        let mode = if window_select { "Window" } else { "Crossing" };
+        self.set_status(
+            format!(
+                "{mode} selection · {} object(s) selected",
+                self.selected_object_ids.len()
+            ),
+            false,
+        );
     }
 
     fn show_status_bar(&self, ui: &mut egui::Ui) {
@@ -3794,6 +3897,169 @@ fn draw_gumball(painter: &egui::Painter, camera: SceneCamera, origin: [f32; 3]) 
     painter.circle_stroke(center, 7.0, Stroke::new(1.5, Color32::from_rgb(19, 24, 31)));
 }
 
+fn select_scene_objects_in_rect(
+    objects: &[SceneItem],
+    camera: SceneCamera,
+    selection: egui::Rect,
+    window_select: bool,
+) -> Vec<u64> {
+    objects
+        .iter()
+        .filter_map(|item| {
+            let projected: Vec<_> = item
+                .mesh
+                .vertices
+                .iter()
+                .map(|point| camera.project(*point))
+                .collect();
+            if projected.is_empty() {
+                return None;
+            }
+            let (min, max) = projected.iter().fold(
+                (
+                    Pos2::new(f32::INFINITY, f32::INFINITY),
+                    Pos2::new(f32::NEG_INFINITY, f32::NEG_INFINITY),
+                ),
+                |(min, max), point| {
+                    (
+                        Pos2::new(min.x.min(point.position.x), min.y.min(point.position.y)),
+                        Pos2::new(max.x.max(point.position.x), max.y.max(point.position.y)),
+                    )
+                },
+            );
+            let bounds = egui::Rect::from_min_max(min, max).expand(2.0);
+            let selected = if window_select {
+                selection.contains_rect(bounds)
+            } else {
+                selection.intersects(bounds) && item_crosses_selection(item, &projected, selection)
+            };
+            selected.then_some(item.data.id)
+        })
+        .collect()
+}
+
+fn draw_selection_marquee(painter: &egui::Painter, start: Pos2, end: Pos2) {
+    let rect = egui::Rect::from_two_pos(start, end);
+    let window_select = end.x >= start.x;
+    let (fill, stroke) = if window_select {
+        (
+            Color32::from_rgba_unmultiplied(73, 168, 232, 32),
+            Color32::from_rgb(88, 190, 246),
+        )
+    } else {
+        (
+            Color32::from_rgba_unmultiplied(75, 205, 150, 32),
+            Color32::from_rgb(92, 221, 166),
+        )
+    };
+    painter.rect_filled(rect, egui::CornerRadius::ZERO, fill);
+    painter.rect_stroke(
+        rect,
+        egui::CornerRadius::ZERO,
+        Stroke::new(1.5, stroke),
+        egui::StrokeKind::Inside,
+    );
+}
+
+fn item_crosses_selection(
+    item: &SceneItem,
+    projected: &[ProjectedPoint],
+    selection: egui::Rect,
+) -> bool {
+    if projected
+        .iter()
+        .any(|point| selection.contains(point.position))
+    {
+        return true;
+    }
+    if item.mesh.faces.is_empty() {
+        let kind = item.data.model.kind;
+        let closed = !matches!(
+            kind,
+            PrimitiveKind::LineCurve
+                | PrimitiveKind::OpenPolylineCurve
+                | PrimitiveKind::BezierCurve
+                | PrimitiveKind::ArcCurve
+        );
+        let segments = if closed {
+            projected.len()
+        } else {
+            projected.len().saturating_sub(1)
+        };
+        return (0..segments).any(|index| {
+            !projected.is_empty()
+                && segment_intersects_rect(
+                    projected[index].position,
+                    projected[(index + 1) % projected.len()].position,
+                    selection,
+                )
+        });
+    }
+
+    let corners = [
+        selection.left_top(),
+        selection.right_top(),
+        selection.left_bottom(),
+        selection.right_bottom(),
+    ];
+    item.mesh.faces.iter().any(|face| {
+        if face.indices.len() < 3 || face.indices.iter().any(|index| *index >= projected.len()) {
+            return false;
+        }
+        let polygon: Vec<_> = face.indices.iter().map(|index| projected[*index]).collect();
+        for index in 1..polygon.len() - 1 {
+            let triangle = [polygon[0], polygon[index], polygon[index + 1]];
+            if corners.iter().any(|corner| {
+                point_in_triangle_depth(*corner, triangle[0], triangle[1], triangle[2]).is_some()
+            }) {
+                return true;
+            }
+            for edge in 0..3 {
+                if segment_intersects_rect(
+                    triangle[edge].position,
+                    triangle[(edge + 1) % 3].position,
+                    selection,
+                ) {
+                    return true;
+                }
+            }
+        }
+        false
+    })
+}
+
+fn segment_intersects_rect(start: Pos2, end: Pos2, rect: egui::Rect) -> bool {
+    if rect.contains(start) || rect.contains(end) {
+        return true;
+    }
+    let delta = end - start;
+    let mut lower = 0.0_f32;
+    let mut upper = 1.0_f32;
+    for (p, q) in [
+        (-delta.x, start.x - rect.left()),
+        (delta.x, rect.right() - start.x),
+        (-delta.y, start.y - rect.top()),
+        (delta.y, rect.bottom() - start.y),
+    ] {
+        if p.abs() <= f32::EPSILON {
+            if q < 0.0 {
+                return false;
+            }
+            continue;
+        }
+        let fraction = q / p;
+        if p < 0.0 {
+            lower = lower.max(fraction);
+        } else {
+            upper = upper.min(fraction);
+        }
+        if lower > upper {
+            return false;
+        }
+    }
+    true
+}
+
 fn draw_scene_preview(
     painter: &egui::Painter,
     rect: egui::Rect,
@@ -3971,12 +4237,11 @@ fn draw_scene_preview(
     }
     let instruction = if mode == InteractionMode::Place {
         format!(
-            "Place {} · click to add · Esc to select · drag empty space to orbit",
+            "Place {} · click to add · Esc to select · right-drag to orbit",
             active_kind.display_name()
         )
     } else {
-        "Select · Ctrl-click to add/remove · drag to move the selection · empty-space drag orbits"
-            .to_owned()
+        "Select · drag empty space to box-select · Shift/Ctrl adds · right-drag orbits".to_owned()
     };
     painter.text(
         Pos2::new(rect.left() + 12.0, rect.bottom() - 12.0),
@@ -5490,6 +5755,69 @@ mod preview_tests {
         let amount = camera.gumball_axis_delta(0, screen_drag).unwrap();
         assert!((amount - 3.5).abs() < 1e-5);
         assert!(camera.gumball_axis_segment(origin, 1).is_none());
+    }
+
+    #[test]
+    fn viewport_window_selection_contains_objects_and_crossing_selects_intersections() {
+        let make_item = |id: u64, low: [f32; 2], high: [f32; 2]| SceneItem {
+            data: SceneObjectData {
+                id,
+                model: PrimitiveModel::new(PrimitiveKind::PlanarSurface, [0.0; 3]).unwrap(),
+            },
+            mesh: PreviewMesh {
+                vertices: vec![
+                    [low[0], low[1], 0.0],
+                    [high[0], low[1], 0.0],
+                    [high[0], high[1], 0.0],
+                    [low[0], high[1], 0.0],
+                ],
+                faces: vec![PreviewFace {
+                    indices: vec![0, 1, 2, 3],
+                    normal: [0.0, 0.0, 1.0],
+                }],
+            },
+            analysis: None,
+        };
+        let items = vec![
+            make_item(1, [-20.0, -20.0], [-10.0, -10.0]),
+            make_item(2, [10.0, 10.0], [20.0, 20.0]),
+        ];
+        let rect = egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0));
+        let camera = scene_camera(
+            rect,
+            &items,
+            ViewportCameraState::for_preset(ViewPreset::Isometric),
+        );
+        let points: Vec<_> = items[0]
+            .mesh
+            .vertices
+            .iter()
+            .map(|point| camera.project(*point).position)
+            .collect();
+        let bounds = points.iter().fold(
+            egui::Rect::from_min_max(
+                Pos2::new(f32::INFINITY, f32::INFINITY),
+                Pos2::new(f32::NEG_INFINITY, f32::NEG_INFINITY),
+            ),
+            |bounds, point| {
+                egui::Rect::from_min_max(
+                    Pos2::new(bounds.min.x.min(point.x), bounds.min.y.min(point.y)),
+                    Pos2::new(bounds.max.x.max(point.x), bounds.max.y.max(point.y)),
+                )
+            },
+        );
+        let window = bounds.expand(5.0);
+        assert_eq!(
+            select_scene_objects_in_rect(&items, camera, window, true),
+            [1]
+        );
+
+        let partial = egui::Rect::from_min_max(window.min, bounds.center() + Vec2::new(1.0, 1.0));
+        assert!(select_scene_objects_in_rect(&items, camera, partial, true).is_empty());
+        assert_eq!(
+            select_scene_objects_in_rect(&items, camera, partial, false),
+            [1]
+        );
     }
 
     #[test]

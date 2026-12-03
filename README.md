@@ -27,7 +27,7 @@ Current implementation:
 - A Rust FFI crate that loads the kernel DLL, checks its ABI version, owns shape handles safely, and converts kernel errors.
 - A Rust desktop app that opens to a project manager with create/open actions, a persisted recent-project list, and a folder browser for `.ojcad` files.
 - A modern dark editor workspace with a left primitive toolbox, an object list, and a fitted central viewport. Switch between one large view and a four-view Top/Front/Right/Perspective layout with independent camera navigation.
-- A multi-object canvas workflow: choose a tool and click a viewport repeatedly to place objects on its construction plane, Ctrl-click objects in the viewport or object list to build a group selection, then drag or use `Move dx dy dz` to transform the group along the active view's axes.
+- A multi-object canvas workflow: choose a tool and click a viewport repeatedly to place objects on its construction plane; click or drag a window/crossing box to select models, use Shift/Ctrl to add to a selection, then drag or use `Move dx dy dz` to transform the group.
 - A viewport move gumball with color-coded X/Y/Z handles for constrained single-object or group translation; dragging a handle moves the selection along that world axis.
 - Session undo/redo for placing, deleting, regenerating, and moving scene objects, available with **Ctrl+Z**, **Ctrl+Y**, or the editor buttons. The bounded history lasts for the open session and is not stored in `.ojcad` files.
 - A safe new-canvas workflow: use **New** or **Ctrl+N** to reset the modeling tools and start blank; when the scene contains objects, choose to save, discard, or cancel first.
@@ -68,7 +68,7 @@ See the [development roadmap](DEVELOPMENT_ROADMAP.md) for stage gates and the [a
 - **C++ and OCCT:** CAD kernel operations and jewellery geometry.
 - **CMake and Cargo:** native and Rust builds.
 
-The viewport displays every saved scene object together, supports click selection and drag-to-move on the XY workplane, and uses OCCT tessellation after regeneration. Orbit, wheel zoom, middle-button pan, and Fit keep the scene framed inside the clipped view. Mesh export uses OCCT tessellation at 0.05 mm linear deflection and 0.35 rad angular deflection. Desktop `.ojcad` scene saves use version 22 and read legacy versions 1 through 21. The command-line editing tools still write single-object version 21 files.
+The viewport displays every saved scene object together, supports click and window/crossing selection, and uses OCCT tessellation after regeneration. Drag selected objects or the move gumball to transform them; left-to-right empty-space drags select objects fully inside the window, while right-to-left drags select geometry crossing the box. Right-drag orbits, middle-drag pans, and wheel zoom and Fit keep the scene framed inside the clipped view. Mesh export uses OCCT tessellation at 0.05 mm linear deflection and 0.35 rad angular deflection. Desktop `.ojcad` scene saves use version 22 and read legacy versions 1 through 21. The command-line editing tools still write single-object version 21 files.
 
 ## Build and test (Windows)
 
