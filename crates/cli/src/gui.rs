@@ -132,11 +132,18 @@ struct CurveDraft {
 }
 
 impl CurveDraft {
-    fn project_to_plane(&self, point_mm: [f64; 3]) -> [f64; 3] {
+    fn local_point(&self, point_mm: [f64; 3]) -> [f64; 2] {
         let origin = self.points_mm[0];
         let relative = std::array::from_fn(|axis| point_mm[axis] - origin[axis]);
-        let coordinate_u = dot_f64(relative, self.plane_right);
-        let coordinate_v = dot_f64(relative, self.plane_up);
+        [
+            dot_f64(relative, self.plane_right),
+            dot_f64(relative, self.plane_up),
+        ]
+    }
+
+    fn project_to_plane(&self, point_mm: [f64; 3]) -> [f64; 3] {
+        let origin = self.points_mm[0];
+        let [coordinate_u, coordinate_v] = self.local_point(point_mm);
         std::array::from_fn(|axis| {
             origin[axis]
                 + self.plane_right[axis] * coordinate_u
@@ -144,11 +151,37 @@ impl CurveDraft {
         })
     }
 
+    fn ellipse_axes(&self) -> Option<(f64, f64, [f64; 2], [f64; 2])> {
+        if self.points_mm.len() < 3 {
+            return None;
+        }
+        let major = self.local_point(self.points_mm[1]);
+        let radius_x = major[0].hypot(major[1]);
+        if !radius_x.is_finite() || radius_x <= 1e-8 {
+            return None;
+        }
+        let axis_u = [major[0] / radius_x, major[1] / radius_x];
+        let axis_v = [-axis_u[1], axis_u[0]];
+        let minor = self.local_point(self.points_mm[2]);
+        let radius_y = (minor[0] * axis_v[0] + minor[1] * axis_v[1]).abs();
+        (radius_y.is_finite() && radius_y > 1e-8).then_some((radius_x, radius_y, axis_u, axis_v))
+    }
+
     fn can_finish(&self) -> bool {
         match self.kind {
             PrimitiveKind::LineCurve => self.points_mm.len() == 2,
             PrimitiveKind::OpenPolylineCurve => (2..=64).contains(&self.points_mm.len()),
             PrimitiveKind::PolylineCurve => (3..=64).contains(&self.points_mm.len()),
+            PrimitiveKind::CircleCurve => {
+                if self.points_mm.len() != 2 {
+                    return false;
+                }
+                let radius = self.local_point(self.points_mm[1]);
+                radius[0].hypot(radius[1]) > 1e-8
+            }
+            PrimitiveKind::EllipseCurve => {
+                self.points_mm.len() == 3 && self.ellipse_axes().is_some()
+            }
             _ => false,
         }
     }
@@ -2029,7 +2062,9 @@ impl CadApp {
         match self.kind {
             PrimitiveKind::LineCurve
             | PrimitiveKind::OpenPolylineCurve
-            | PrimitiveKind::PolylineCurve => {
+            | PrimitiveKind::PolylineCurve
+            | PrimitiveKind::CircleCurve
+            | PrimitiveKind::EllipseCurve => {
                 self.add_curve_draft_point(point_mm, camera, view_index);
             }
             _ => self.place_current_tool_at(point_mm),
@@ -2078,6 +2113,10 @@ impl CadApp {
                     PrimitiveKind::PolylineCurve => {
                         "Profile start set · add at least three vertices, then Finish curve."
                     }
+                    PrimitiveKind::CircleCurve => "Circle center set · click the circumference.",
+                    PrimitiveKind::EllipseCurve => {
+                        "Ellipse center set · click the major-axis endpoint."
+                    }
                     _ => unreachable!(),
                 },
                 false,
@@ -2101,6 +2140,13 @@ impl CadApp {
             );
             return;
         }
+        if draft.kind == PrimitiveKind::EllipseCurve && draft.points_mm.len() >= 3 {
+            self.set_status(
+                "Remove the invalid minor-axis point with Ctrl+Z before trying again.",
+                true,
+            );
+            return;
+        }
         if draft.points_mm.len() >= 64 {
             self.set_status("A curve draft can contain at most 64 vertices.", true);
             return;
@@ -2108,8 +2154,22 @@ impl CadApp {
         draft.points_mm.push(point_mm);
         let point_count = draft.points_mm.len();
         let kind = draft.kind;
-        if kind == PrimitiveKind::LineCurve {
+        if matches!(
+            kind,
+            PrimitiveKind::LineCurve | PrimitiveKind::CircleCurve | PrimitiveKind::EllipseCurve
+        ) && draft.can_finish()
+        {
             self.finish_curve_draft();
+        } else if kind == PrimitiveKind::EllipseCurve && point_count == 2 {
+            self.set_status(
+                "Ellipse major axis set · click the minor-axis distance.",
+                false,
+            );
+        } else if kind == PrimitiveKind::EllipseCurve && point_count == 3 {
+            self.set_status(
+                "The ellipse minor axis needs a non-zero distance from the major axis · Ctrl+Z to retry.",
+                true,
+            );
         } else {
             let label = if kind == PrimitiveKind::PolylineCurve {
                 "profile"
@@ -2130,10 +2190,16 @@ impl CadApp {
             return;
         };
         if !draft.can_finish() {
-            let minimum = if draft.kind == PrimitiveKind::PolylineCurve {
-                3
-            } else {
-                2
+            if draft.kind == PrimitiveKind::EllipseCurve && draft.points_mm.len() >= 3 {
+                self.set_status(
+                    "The ellipse minor axis needs a non-zero distance from the major axis.",
+                    true,
+                );
+                return;
+            }
+            let minimum = match draft.kind {
+                PrimitiveKind::PolylineCurve | PrimitiveKind::EllipseCurve => 3,
+                _ => 2,
             };
             self.set_status(
                 format!("Add at least {minimum} distinct points before finishing."),
@@ -4811,6 +4877,18 @@ impl CadApp {
                             Some(PrimitiveKind::PolylineCurve) => {
                                 "Closed polyline · click profile points, then finish"
                             }
+                            Some(PrimitiveKind::CircleCurve) => {
+                                "Circle · click center, then circumference"
+                            }
+                            Some(PrimitiveKind::EllipseCurve) => {
+                                "Ellipse · click center, major end, and minor-axis distance"
+                            }
+                            None if self.kind == PrimitiveKind::CircleCurve => {
+                                "Circle · click center, then circumference"
+                            }
+                            None if self.kind == PrimitiveKind::EllipseCurve => {
+                                "Ellipse · click center, major end, and minor-axis distance"
+                            }
                             _ => "Place · click canvas to add another",
                         }
                     }
@@ -6732,34 +6810,60 @@ fn curve_model_from_draft(draft: &CurveDraft) -> Result<PrimitiveModel, Box<dyn 
             ]
         })
         .collect();
-    let right = draft.plane_right;
-    let up = draft.plane_up;
-    let normal = [
-        right[1] * up[2] - right[2] * up[1],
-        right[2] * up[0] - right[0] * up[2],
-        right[0] * up[1] - right[1] * up[0],
-    ];
-    let rotation = std::array::from_fn(|row| [right[row], up[row], normal[row]]);
-    let transform = TransformParams {
-        translation_mm: origin,
-        rotation_deg: euler_from_rotation_matrix(rotation),
-        ..TransformParams::IDENTITY
+    let transform_for_basis = |right: [f64; 3], up: [f64; 3]| {
+        let normal = [
+            right[1] * up[2] - right[2] * up[1],
+            right[2] * up[0] - right[0] * up[2],
+            right[0] * up[1] - right[1] * up[0],
+        ];
+        let rotation = std::array::from_fn(|row| [right[row], up[row], normal[row]]);
+        TransformParams {
+            translation_mm: origin,
+            rotation_deg: euler_from_rotation_matrix(rotation),
+            ..TransformParams::IDENTITY
+        }
     };
-    let model = PrimitiveModel::new(draft.kind, [0.0; 3])?.with_transform(transform)?;
+    let plane_transform = transform_for_basis(draft.plane_right, draft.plane_up);
     match draft.kind {
-        PrimitiveKind::LineCurve => {
-            let line = LineFeature::new(local_points[0], local_points[1])?;
-            model.with_line(Some(line))
+        PrimitiveKind::CircleCurve => {
+            let radius_mm = local_points[1][0].hypot(local_points[1][1]);
+            PrimitiveModel::new(draft.kind, [radius_mm, 0.0, 0.0])?.with_transform(plane_transform)
         }
-        PrimitiveKind::OpenPolylineCurve => {
-            let polyline = OpenPolylineFeature::from_points(&local_points)?;
-            model.with_open_polyline(Some(polyline))
+        PrimitiveKind::EllipseCurve => {
+            let (radius_x, radius_y, axis_u, axis_v) = draft
+                .ellipse_axes()
+                .ok_or("ellipse needs non-zero major and minor radii")?;
+            let right = std::array::from_fn(|axis| {
+                draft.plane_right[axis] * axis_u[0] + draft.plane_up[axis] * axis_u[1]
+            });
+            let up = std::array::from_fn(|axis| {
+                draft.plane_right[axis] * axis_v[0] + draft.plane_up[axis] * axis_v[1]
+            });
+            PrimitiveModel::new(draft.kind, [radius_x, radius_y, 0.0])?
+                .with_transform(transform_for_basis(right, up))
         }
-        PrimitiveKind::PolylineCurve => {
-            let profile = PolygonProfile::from_points(&local_points)?;
-            model.with_profile(profile)
+        PrimitiveKind::LineCurve
+        | PrimitiveKind::OpenPolylineCurve
+        | PrimitiveKind::PolylineCurve => {
+            let model =
+                PrimitiveModel::new(draft.kind, [0.0; 3])?.with_transform(plane_transform)?;
+            match draft.kind {
+                PrimitiveKind::LineCurve => {
+                    let line = LineFeature::new(local_points[0], local_points[1])?;
+                    model.with_line(Some(line))
+                }
+                PrimitiveKind::OpenPolylineCurve => {
+                    let polyline = OpenPolylineFeature::from_points(&local_points)?;
+                    model.with_open_polyline(Some(polyline))
+                }
+                PrimitiveKind::PolylineCurve => {
+                    let profile = PolygonProfile::from_points(&local_points)?;
+                    model.with_profile(profile)
+                }
+                _ => unreachable!(),
+            }
         }
-        _ => Err("only line and polyline curve tools accept viewport point drawing".into()),
+        _ => Err("this curve tool does not support viewport point drawing".into()),
     }
 }
 
@@ -7297,20 +7401,7 @@ fn draw_curve_draft(
     draft: &CurveDraft,
     hover_position: Option<SnappedPoint>,
 ) {
-    let mut points = draft.points_mm.clone();
-    if let Some(target) = hover_position {
-        let target = draft.project_to_plane(target.position_mm);
-        let last = *points.last().expect("a curve draft has a first point");
-        if target
-            .iter()
-            .zip(last)
-            .map(|(target, last)| (target - last).powi(2))
-            .sum::<f64>()
-            > 1e-16
-        {
-            points.push(target);
-        }
-    }
+    let points = curve_draft_preview_points(draft, hover_position);
     let projected: Vec<_> = points
         .iter()
         .map(|point| camera.project(point.map(|value| value as f32)).position)
@@ -7339,6 +7430,69 @@ fn draw_curve_draft(
         };
         painter.circle_filled(*point, if index == 0 { 4.0 } else { 3.0 }, color);
     }
+}
+
+fn curve_draft_preview_points(
+    draft: &CurveDraft,
+    hover_position: Option<SnappedPoint>,
+) -> Vec<[f64; 3]> {
+    let mut points = draft.points_mm.clone();
+    if let Some(target) = hover_position {
+        let target = draft.project_to_plane(target.position_mm);
+        let last = *points.last().expect("a curve draft has a first point");
+        if target
+            .iter()
+            .zip(last)
+            .map(|(target, last)| (target - last).powi(2))
+            .sum::<f64>()
+            > 1e-16
+        {
+            points.push(target);
+        }
+    }
+    match draft.kind {
+        PrimitiveKind::CircleCurve if points.len() >= 2 => {
+            let center = points[0];
+            let relative = std::array::from_fn(|axis| points[1][axis] - center[axis]);
+            let radius =
+                dot_f64(relative, draft.plane_right).hypot(dot_f64(relative, draft.plane_up));
+            if radius > 1e-8 {
+                return (0..=64)
+                    .map(|index| {
+                        let angle = std::f64::consts::TAU * index as f64 / 64.0;
+                        std::array::from_fn(|axis| {
+                            center[axis]
+                                + radius * angle.cos() * draft.plane_right[axis]
+                                + radius * angle.sin() * draft.plane_up[axis]
+                        })
+                    })
+                    .collect();
+            }
+        }
+        PrimitiveKind::EllipseCurve if points.len() >= 3 => {
+            let preview_draft = CurveDraft {
+                points_mm: points.clone(),
+                ..draft.clone()
+            };
+            if let Some((radius_x, radius_y, axis_u, axis_v)) = preview_draft.ellipse_axes() {
+                let center = points[0];
+                return (0..=64)
+                    .map(|index| {
+                        let angle = std::f64::consts::TAU * index as f64 / 64.0;
+                        let u =
+                            radius_x * angle.cos() * axis_u[0] + radius_y * angle.sin() * axis_v[0];
+                        let v =
+                            radius_x * angle.cos() * axis_u[1] + radius_y * angle.sin() * axis_v[1];
+                        std::array::from_fn(|axis| {
+                            center[axis] + u * draft.plane_right[axis] + v * draft.plane_up[axis]
+                        })
+                    })
+                    .collect();
+            }
+        }
+        _ => {}
+    }
+    points
 }
 
 fn draw_scene_preview(
@@ -7577,6 +7731,11 @@ fn draw_scene_preview(
                         }
                         PrimitiveKind::OpenPolylineCurve => "Polyline point",
                         PrimitiveKind::PolylineCurve => "Profile point",
+                        PrimitiveKind::CircleCurve => "Circle radius",
+                        PrimitiveKind::EllipseCurve if draft.points_mm.len() == 1 => {
+                            "Ellipse major axis"
+                        }
+                        PrimitiveKind::EllipseCurve => "Ellipse minor axis",
                         _ => active_kind.display_name(),
                     }
                 } else {
@@ -7600,6 +7759,12 @@ fn draw_scene_preview(
             Some(PrimitiveKind::PolylineCurve) => {
                 "Closed polyline · click 3+ profile points · Enter or Finish curve to complete"
                     .to_owned()
+            }
+            Some(PrimitiveKind::CircleCurve) => {
+                "Circle · click center and circumference · F3/F9 snapping applies".to_owned()
+            }
+            Some(PrimitiveKind::EllipseCurve) => {
+                "Ellipse · click center, major end, and minor-axis distance".to_owned()
             }
             _ => format!(
                 "Place {} · click to add · Esc to select · right-drag to orbit",
@@ -10899,6 +11064,42 @@ mod preview_tests {
             let shape = model.create_shape(&kernel).unwrap();
             assert!(shape.is_valid().unwrap());
             assert!((shape.length_mm().unwrap() - 85.0_f64.sqrt()).abs() < 1e-4);
+
+            let circle = CurveDraft {
+                kind: PrimitiveKind::CircleCurve,
+                view_index: 0,
+                plane_right,
+                plane_up,
+                points_mm: vec![start, end],
+            };
+            assert!(circle.can_finish());
+            let circle_model = curve_model_from_draft(&circle).unwrap();
+            assert!((circle_model.values()[0] - 85.0_f64.sqrt()).abs() < 1e-5);
+            let circle_shape = circle_model.create_shape(&kernel).unwrap();
+            assert!(circle_shape.is_valid().unwrap());
+            assert!(
+                (circle_shape.length_mm().unwrap() - std::f64::consts::TAU * 85.0_f64.sqrt()).abs()
+                    < 1e-3
+            );
+
+            let ellipse = CurveDraft {
+                kind: PrimitiveKind::EllipseCurve,
+                view_index: 0,
+                plane_right,
+                plane_up,
+                points_mm: vec![
+                    start,
+                    camera.construction_plane_point([8.0, -3.0]).map(f64::from),
+                    camera.construction_plane_point([2.0, -1.0]).map(f64::from),
+                ],
+            };
+            assert!(ellipse.can_finish());
+            let ellipse_model = curve_model_from_draft(&ellipse).unwrap();
+            let ellipse_values = ellipse_model.values();
+            assert!((ellipse_values[0] - 6.0).abs() < 1e-5);
+            assert!((ellipse_values[1] - 2.0).abs() < 1e-5);
+            let ellipse_shape = ellipse_model.create_shape(&kernel).unwrap();
+            assert!(ellipse_shape.is_valid().unwrap());
         }
     }
 
@@ -10973,6 +11174,117 @@ mod preview_tests {
             SceneDocument::parse(&document.serialize().unwrap()).unwrap(),
             document
         );
+    }
+
+    #[test]
+    fn viewport_circle_and_ellipse_tools_create_snapped_parametric_curves() {
+        let camera = scene_camera(
+            egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0)),
+            &[],
+            ViewportCameraState::for_preset(ViewPreset::Top),
+        );
+        let mut app = CadApp::new();
+        let existing = PrimitiveModel::new(PrimitiveKind::Box, [2.0, 2.0, 2.0]).unwrap();
+        app.add_scene_model(existing).unwrap();
+
+        app.kind = PrimitiveKind::CircleCurve;
+        app.interaction_mode = InteractionMode::Place;
+        app.handle_tool_viewport_click([2.0, 3.0, 0.0], camera, 0);
+        assert_eq!(app.scene_objects.len(), 1);
+        assert!(app.curve_draft.is_some());
+        app.handle_tool_viewport_click([7.0, 3.0, 0.0], camera, 0);
+        assert_eq!(app.scene_objects.len(), 2);
+        assert!(app.curve_draft.is_none());
+        let circle = app.scene_objects[1].data.model;
+        assert_eq!(circle.kind, PrimitiveKind::CircleCurve);
+        assert_eq!(circle.values(), [5.0, 0.0, 0.0]);
+        assert_eq!(circle.transform.translation_mm, [2.0, 3.0, 0.0]);
+
+        app.kind = PrimitiveKind::EllipseCurve;
+        app.interaction_mode = InteractionMode::Place;
+        app.handle_tool_viewport_click([10.0, 10.0, 0.0], camera, 0);
+        app.handle_tool_viewport_click([16.0, 10.0, 0.0], camera, 0);
+        assert!(app.curve_draft.is_some());
+        app.handle_tool_viewport_click([10.0, 12.0, 0.0], camera, 0);
+        assert_eq!(app.scene_objects.len(), 3);
+        assert!(app.curve_draft.is_none());
+        let ellipse = app.scene_objects[2].data.model;
+        assert_eq!(ellipse.kind, PrimitiveKind::EllipseCurve);
+        assert_eq!(ellipse.values(), [6.0, 2.0, 0.0]);
+        assert_eq!(ellipse.transform.translation_mm, [10.0, 10.0, 0.0]);
+
+        let document = SceneDocument {
+            next_layer_id: DEFAULT_SCENE_LAYER_ID + 1,
+            active_layer_id: DEFAULT_SCENE_LAYER_ID,
+            layers: vec![SceneLayerData::default_layer()],
+            next_object_id: app.next_object_id,
+            next_group_id: app.next_group_id,
+            objects: app.scene_objects.iter().map(|item| item.data).collect(),
+        };
+        assert_eq!(
+            SceneDocument::parse(&document.serialize().unwrap()).unwrap(),
+            document
+        );
+    }
+
+    #[test]
+    fn ellipse_viewport_preview_uses_a_perpendicular_minor_axis() {
+        let draft = CurveDraft {
+            kind: PrimitiveKind::EllipseCurve,
+            view_index: 0,
+            plane_right: [1.0, 0.0, 0.0],
+            plane_up: [0.0, 0.0, 1.0],
+            points_mm: vec![[1.0, 2.0, 3.0], [7.0, 2.0, 3.0]],
+        };
+        let hover = SnappedPoint {
+            position_mm: [1.0, 2.0, 5.0],
+            kind: SnapKind::None,
+        };
+
+        let preview = curve_draft_preview_points(&draft, Some(hover));
+
+        assert_eq!(preview.len(), 65);
+        assert!((preview[0][0] - 7.0).abs() < 1e-8);
+        assert!((preview[0][2] - 3.0).abs() < 1e-8);
+        assert!((preview[16][0] - 1.0).abs() < 1e-8);
+        assert!((preview[16][2] - 5.0).abs() < 1e-8);
+    }
+
+    #[test]
+    fn circle_viewport_preview_tracks_the_snapped_radius() {
+        let draft = CurveDraft {
+            kind: PrimitiveKind::CircleCurve,
+            view_index: 0,
+            plane_right: [1.0, 0.0, 0.0],
+            plane_up: [0.0, 0.0, 1.0],
+            points_mm: vec![[2.0, 3.0, 4.0]],
+        };
+        let hover = SnappedPoint {
+            position_mm: [5.0, 3.0, 4.0],
+            kind: SnapKind::Grid,
+        };
+
+        let preview = curve_draft_preview_points(&draft, Some(hover));
+
+        assert_eq!(preview.len(), 65);
+        assert!((preview[0][0] - 5.0).abs() < 1e-8);
+        assert!((preview[0][2] - 4.0).abs() < 1e-8);
+        assert!((preview[16][0] - 2.0).abs() < 1e-8);
+        assert!((preview[16][2] - 7.0).abs() < 1e-8);
+    }
+
+    #[test]
+    fn ellipse_draft_rejects_a_zero_minor_axis() {
+        let draft = CurveDraft {
+            kind: PrimitiveKind::EllipseCurve,
+            view_index: 0,
+            plane_right: [1.0, 0.0, 0.0],
+            plane_up: [0.0, 1.0, 0.0],
+            points_mm: vec![[0.0, 0.0, 0.0], [5.0, 0.0, 0.0], [8.0, 0.0, 0.0]],
+        };
+
+        assert!(!draft.can_finish());
+        assert!(curve_model_from_draft(&draft).is_err());
     }
 
     #[test]

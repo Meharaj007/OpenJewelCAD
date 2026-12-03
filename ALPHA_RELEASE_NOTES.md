@@ -6,7 +6,7 @@ This is an early Windows x64 preview of Open Jewel CAD. It is for trying the cur
 
 - Dark desktop workspace with a project manager, recent projects, file browser, clipped multi-view viewport, and searchable tool palette.
 - Desktop `.ojcad` scenes use format version 28 and preserve object parameters, transforms, names, visibility, per-object locks, flat groups, layers, and active-layer context. Desktop versions 22–27 migrate on open; older single-feature projects through version 21 remain readable. The CLI single-feature workflow still writes version 21.
-- A multi-object canvas with repeated active-tool placement, translucent snapped-cursor previews, viewport and window selection, group transforms, object Lock/Unlock, bulk selection deletion, and bounded session undo/redo for common edits.
+- A multi-object canvas with repeated active-tool placement, two-click circles, three-click ellipses, translucent snapped-cursor previews, viewport and window selection, group transforms, object Lock/Unlock, bulk selection deletion, and bounded session undo/redo for common edits.
 - OCCT-based primitives, editable curves, planar faces, directional extrusions, partial and full revolved surfaces, closed-profile extrusions, and full revolved solids.
 - Transforms, mirrors, linear and circular arrays, primitive-based boolean operations, measurements, validity checks, and STL/OBJ export.
 - A Windows portable build with the OCCT runtime DLLs and third-party notices.
