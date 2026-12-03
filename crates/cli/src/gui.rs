@@ -51,7 +51,7 @@ enum AppPage {
     Editor,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ViewPreset {
     Isometric,
     Top,
@@ -119,6 +119,38 @@ struct CopyViewportPreview {
     selected_ids: BTreeSet<u64>,
     base_point_mm: Option<[f64; 3]>,
     target_point_mm: Option<[f64; 3]>,
+}
+
+#[derive(Clone)]
+struct CurveDraft {
+    kind: PrimitiveKind,
+    view_index: usize,
+    plane_right: [f64; 3],
+    plane_up: [f64; 3],
+    points_mm: Vec<[f64; 3]>,
+}
+
+impl CurveDraft {
+    fn project_to_plane(&self, point_mm: [f64; 3]) -> [f64; 3] {
+        let origin = self.points_mm[0];
+        let relative = std::array::from_fn(|axis| point_mm[axis] - origin[axis]);
+        let coordinate_u = dot_f64(relative, self.plane_right);
+        let coordinate_v = dot_f64(relative, self.plane_up);
+        std::array::from_fn(|axis| {
+            origin[axis]
+                + self.plane_right[axis] * coordinate_u
+                + self.plane_up[axis] * coordinate_v
+        })
+    }
+
+    fn can_finish(&self) -> bool {
+        match self.kind {
+            PrimitiveKind::LineCurve => self.points_mm.len() == 2,
+            PrimitiveKind::OpenPolylineCurve => (2..=64).contains(&self.points_mm.len()),
+            PrimitiveKind::PolylineCurve => (3..=64).contains(&self.points_mm.len()),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -300,6 +332,7 @@ struct CadApp {
     selected_object_ids: BTreeSet<u64>,
     interaction_mode: InteractionMode,
     copy_session: Option<CopySession>,
+    curve_draft: Option<CurveDraft>,
     dragging_object_id: Option<u64>,
     dragging_gumball_handle: Option<GumballHandle>,
     gumball_mode: GumballMode,
@@ -392,6 +425,7 @@ impl CadApp {
             selected_object_ids: BTreeSet::new(),
             interaction_mode: InteractionMode::Select,
             copy_session: None,
+            curve_draft: None,
             dragging_object_id: None,
             dragging_gumball_handle: None,
             gumball_mode: GumballMode::Move,
@@ -957,6 +991,7 @@ impl CadApp {
     }
 
     fn reset_editor_tool(&mut self) {
+        self.curve_draft = None;
         self.kind = PrimitiveKind::Box;
         self.parameters_mm = self.kind.defaults();
         self.profile = PolygonProfile::default();
@@ -1007,6 +1042,7 @@ impl CadApp {
         };
         let model = data.model;
         self.copy_session = None;
+        self.curve_draft = None;
         self.selected_object_id = Some(id);
         self.interaction_mode = InteractionMode::Select;
         self.dragging_object_id = None;
@@ -1073,16 +1109,6 @@ impl CadApp {
     }
 
     fn place_current_tool_at(&mut self, position_mm: [f64; 3]) {
-        if self.scene_objects.len() >= super::MAX_SCENE_OBJECTS {
-            self.set_status(
-                format!(
-                    "A project can contain at most {} objects",
-                    super::MAX_SCENE_OBJECTS
-                ),
-                true,
-            );
-            return;
-        }
         let result = (|| {
             let mut model = self.current_model()?;
             let mut transform = model.transform;
@@ -1090,49 +1116,198 @@ impl CadApp {
                 transform.translation_mm[axis] += value;
             }
             model = model.with_transform(transform)?;
-            let mut allocator = SceneDocument {
-                next_object_id: self.next_object_id,
-                objects: Vec::new(),
-            };
-            let id = allocator.add_model(model)?;
-            let next_id = allocator.next_object_id;
-            let item = scene_item_from_model(SceneObjectData { id, model });
-            Ok::<_, Box<dyn Error>>((item, next_id))
+            let placed_name = model.kind.display_name();
+            self.add_scene_model(model)?;
+            Ok::<_, Box<dyn Error>>(placed_name)
         })();
 
         match result {
-            Ok((item, next_id)) => {
-                let placed_name = item.data.model.kind.display_name();
-                let location = item.data.model.transform.translation_mm;
-                let index = self.scene_objects.len();
-                self.record_scene_edit(SceneEdit::Add {
-                    index,
-                    object: item.data,
-                });
-                self.scene_objects.push(item);
-                self.next_object_id = next_id;
-                self.clear_scene_selection();
-                self.analysis = None;
-                self.preview_mesh = None;
-                self.interaction_mode = InteractionMode::Place;
-                let kernel_ready = self
-                    .scene_objects
-                    .last()
-                    .is_some_and(|item| item.analysis.is_some());
-                self.set_status(
-                    if kernel_ready {
-                        format!(
-                            "Placed {placed_name} at {:.2}, {:.2}, {:.2} mm · click to place another · Esc to select",
-                            location[0], location[1], location[2]
-                        )
-                    } else {
-                        format!("Placed {placed_name} · preview only because OCCT regeneration is unavailable")
-                    },
-                    !kernel_ready,
-                );
-            }
+            Ok(placed_name) => self.set_status(
+                format!("Placed {placed_name} · click to place another · Esc to select"),
+                false,
+            ),
             Err(error) => self.set_status(format!("Could not place object: {error}"), true),
         }
+    }
+
+    fn add_scene_model(&mut self, model: PrimitiveModel) -> Result<u64, Box<dyn Error>> {
+        if self.scene_objects.len() >= super::MAX_SCENE_OBJECTS {
+            return Err(format!(
+                "a project can contain at most {} objects",
+                super::MAX_SCENE_OBJECTS
+            )
+            .into());
+        }
+        let mut allocator = SceneDocument {
+            next_object_id: self.next_object_id,
+            objects: Vec::new(),
+        };
+        let id = allocator.add_model(model)?;
+        let object = SceneObjectData { id, model };
+        let index = self.scene_objects.len();
+        let item = scene_item_from_model(object);
+        self.record_scene_edit(SceneEdit::Add { index, object });
+        self.scene_objects.push(item);
+        self.next_object_id = allocator.next_object_id;
+        self.clear_scene_selection();
+        self.analysis = None;
+        self.preview_mesh = None;
+        self.interaction_mode = InteractionMode::Place;
+        Ok(id)
+    }
+
+    fn handle_tool_viewport_click(
+        &mut self,
+        point_mm: [f64; 3],
+        camera: SceneCamera,
+        view_index: usize,
+    ) {
+        match self.kind {
+            PrimitiveKind::LineCurve
+            | PrimitiveKind::OpenPolylineCurve
+            | PrimitiveKind::PolylineCurve => {
+                self.add_curve_draft_point(point_mm, camera, view_index);
+            }
+            _ => self.place_current_tool_at(point_mm),
+        }
+    }
+
+    fn add_curve_draft_point(
+        &mut self,
+        point_mm: [f64; 3],
+        camera: SceneCamera,
+        view_index: usize,
+    ) {
+        if point_mm
+            .iter()
+            .any(|coordinate| !coordinate.is_finite() || coordinate.abs() > 1e7)
+        {
+            self.set_status(
+                "Curve points must be finite and within ±10,000,000 mm.",
+                true,
+            );
+            return;
+        }
+        if let Some(draft) = &self.curve_draft {
+            if draft.view_index != view_index {
+                self.set_status(
+                    "Continue this curve in the viewport where its first point was set, or cancel it.",
+                    true,
+                );
+                return;
+            }
+        } else {
+            let (plane_right, plane_up) = camera.construction_plane_basis();
+            self.curve_draft = Some(CurveDraft {
+                kind: self.kind,
+                view_index,
+                plane_right,
+                plane_up,
+                points_mm: vec![point_mm],
+            });
+            self.set_status(
+                match self.kind {
+                    PrimitiveKind::LineCurve => "Line start set · click the endpoint.",
+                    PrimitiveKind::OpenPolylineCurve => {
+                        "Polyline start set · click vertices, then Finish curve or double-click."
+                    }
+                    PrimitiveKind::PolylineCurve => {
+                        "Profile start set · add at least three vertices, then Finish curve."
+                    }
+                    _ => unreachable!(),
+                },
+                false,
+            );
+            return;
+        }
+
+        let draft = self.curve_draft.as_mut().expect("draft was created above");
+        let point_mm = draft.project_to_plane(point_mm);
+        let previous = *draft.points_mm.last().expect("draft has a starting point");
+        if point_mm
+            .iter()
+            .zip(previous)
+            .map(|(point, previous)| (point - previous).powi(2))
+            .sum::<f64>()
+            <= 1e-16
+        {
+            self.set_status(
+                "That point matches the previous vertex; click a different point.",
+                true,
+            );
+            return;
+        }
+        if draft.points_mm.len() >= 64 {
+            self.set_status("A curve draft can contain at most 64 vertices.", true);
+            return;
+        }
+        draft.points_mm.push(point_mm);
+        let point_count = draft.points_mm.len();
+        let kind = draft.kind;
+        if kind == PrimitiveKind::LineCurve {
+            self.finish_curve_draft();
+        } else {
+            let label = if kind == PrimitiveKind::PolylineCurve {
+                "profile"
+            } else {
+                "polyline"
+            };
+            self.set_status(
+                format!(
+                    "Added {label} point {point_count} · click to continue or finish the curve."
+                ),
+                false,
+            );
+        }
+    }
+
+    fn finish_curve_draft(&mut self) {
+        let Some(draft) = self.curve_draft.clone() else {
+            return;
+        };
+        if !draft.can_finish() {
+            let minimum = if draft.kind == PrimitiveKind::PolylineCurve {
+                3
+            } else {
+                2
+            };
+            self.set_status(
+                format!("Add at least {minimum} distinct points before finishing."),
+                true,
+            );
+            return;
+        }
+        let model = curve_model_from_draft(&draft);
+        match model.and_then(|model| self.add_scene_model(model)) {
+            Ok(_) => {
+                let name = draft.kind.display_name();
+                let point_count = draft.points_mm.len();
+                self.curve_draft = None;
+                self.set_status(
+                    format!("Created {name} from {point_count} viewport points · click to draw another."),
+                    false,
+                );
+            }
+            Err(error) => self.set_status(format!("Could not create curve: {error}"), true),
+        }
+    }
+
+    fn undo_curve_draft_point(&mut self) -> bool {
+        let Some(draft) = self.curve_draft.as_mut() else {
+            return false;
+        };
+        draft.points_mm.pop();
+        let remaining = draft.points_mm.len();
+        if remaining == 0 {
+            self.curve_draft = None;
+            self.set_status("Curve draft cleared.", false);
+        } else {
+            self.set_status(
+                format!("Removed the last curve point · {remaining} point(s) remain."),
+                false,
+            );
+        }
+        true
     }
 
     fn delete_scene_object(&mut self, id: u64) {
@@ -1249,6 +1424,7 @@ impl CadApp {
         }
         self.cancel_gumball_transform();
         self.selection_drag = None;
+        self.curve_draft = None;
         self.copy_session = Some(CopySession {
             source_objects,
             base_point_mm: None,
@@ -1637,8 +1813,10 @@ impl eframe::App for CadApp {
             if let Some(redo) = history_shortcut {
                 if redo {
                     self.redo_scene_edit();
-                } else {
+                } else if !self.undo_curve_draft_point() {
                     self.undo_scene_edit();
+                } else {
+                    // A pending curve point is the newest edit in the active command.
                 }
             }
         }
@@ -1663,13 +1841,6 @@ impl eframe::App for CadApp {
         {
             if self.selection_drag.take().is_some() {
                 self.set_status("Selection cancelled.", false);
-            } else if self.interaction_mode == InteractionMode::Place {
-                self.interaction_mode = InteractionMode::Select;
-                self.clear_scene_selection();
-                self.set_status(
-                    "Select mode · click or drag empty space to select objects.",
-                    false,
-                );
             }
         }
         if self.page == AppPage::Editor
@@ -3103,6 +3274,7 @@ impl CadApp {
 
     fn select_tool_kind(&mut self, kind: PrimitiveKind) {
         self.copy_session = None;
+        self.curve_draft = None;
         let previous_kind = self.kind;
         if previous_kind == kind {
             if self.selected_object_id.is_some() {
@@ -3350,7 +3522,18 @@ impl CadApp {
                         GumballMode::Rotate => "Select · drag a colored ring to rotate",
                         GumballMode::Scale => "Select · drag a colored handle to scale",
                     },
-                    InteractionMode::Place => "Place · click canvas to add another",
+                    InteractionMode::Place => {
+                        match self.curve_draft.as_ref().map(|draft| draft.kind) {
+                            Some(PrimitiveKind::LineCurve) => "Line · click the start and endpoint",
+                            Some(PrimitiveKind::OpenPolylineCurve) => {
+                                "Open polyline · click vertices, then finish"
+                            }
+                            Some(PrimitiveKind::PolylineCurve) => {
+                                "Closed polyline · click profile points, then finish"
+                            }
+                            _ => "Place · click canvas to add another",
+                        }
+                    }
                     InteractionMode::Copy => match self
                         .copy_session
                         .as_ref()
@@ -3381,6 +3564,7 @@ impl CadApp {
                     .clicked()
                 {
                     self.copy_session = None;
+                    self.curve_draft = None;
                     if self.selected_object_id.is_some() {
                         self.transform.translation_mm = [0.0; 3];
                     }
@@ -3403,6 +3587,7 @@ impl CadApp {
                     .clicked()
                 {
                     self.copy_session = None;
+                    self.curve_draft = None;
                     self.interaction_mode = InteractionMode::Select;
                     self.clear_scene_selection();
                     self.analysis = None;
@@ -3436,6 +3621,32 @@ impl CadApp {
                 }
             });
         });
+        if let Some((point_count, can_finish)) = self
+            .curve_draft
+            .as_ref()
+            .map(|draft| (draft.points_mm.len(), draft.can_finish()))
+        {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("Curve draft · {point_count} point(s)"))
+                        .small()
+                        .color(ACCENT),
+                );
+                if ui.small_button("Undo point  Ctrl+Z").clicked() {
+                    self.undo_curve_draft_point();
+                }
+                if ui
+                    .add_enabled(can_finish, egui::Button::new("Finish curve"))
+                    .clicked()
+                {
+                    self.finish_curve_draft();
+                }
+                if ui.small_button("Cancel draft  Esc").clicked() {
+                    self.curve_draft = None;
+                    self.set_status("Curve draft cancelled.", false);
+                }
+            });
+        }
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Snaps").small().color(Color32::GRAY));
             if ui
@@ -3482,6 +3693,14 @@ impl CadApp {
         if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
             if self.interaction_mode == InteractionMode::Copy {
                 self.finish_interactive_copy();
+            } else if self.curve_draft.is_some() {
+                self.curve_draft = None;
+                self.interaction_mode = InteractionMode::Select;
+                self.clear_scene_selection();
+                self.set_status(
+                    "Curve draft cancelled · select an object or choose a tool.",
+                    false,
+                );
             } else {
                 self.cancel_gumball_transform();
                 self.selection_drag = None;
@@ -3757,6 +3976,16 @@ impl CadApp {
             self.dragging_object_id = None;
             self.dragging_gumball_handle = None;
         }
+        if response.hovered()
+            && !ui.ctx().egui_wants_keyboard_input()
+            && ui.input(|input| input.key_pressed(egui::Key::Enter))
+            && self
+                .curve_draft
+                .as_ref()
+                .is_some_and(|draft| draft.view_index == index && draft.can_finish())
+        {
+            self.finish_curve_draft();
+        }
         if response.clicked() {
             self.active_view = index;
             if let Some(pointer) = response.interact_pointer_pos() {
@@ -3770,7 +3999,7 @@ impl CadApp {
                             self.curve_snap_enabled,
                             self.grid_snap_spacing_mm,
                         ) {
-                            self.place_current_tool_at(snapped.position_mm);
+                            self.handle_tool_viewport_click(snapped.position_mm, camera, index);
                         } else {
                             self.set_status(
                                 "Could not map this click onto the active construction plane.",
@@ -3811,6 +4040,13 @@ impl CadApp {
                         }
                     }
                 }
+                if response.double_clicked()
+                    && self.curve_draft.as_ref().is_some_and(|draft| {
+                        draft.kind != PrimitiveKind::LineCurve && draft.can_finish()
+                    })
+                {
+                    self.finish_curve_draft();
+                }
             }
         }
         if response.hovered() {
@@ -3821,6 +4057,10 @@ impl CadApp {
             }
         }
         let hover_position = if response.hovered()
+            && self
+                .curve_draft
+                .as_ref()
+                .is_none_or(|draft| draft.view_index == index)
             && matches!(
                 self.interaction_mode,
                 InteractionMode::Place | InteractionMode::Copy
@@ -3852,6 +4092,7 @@ impl CadApp {
             self.wireframe,
             self.grid_snap_enabled.then_some(self.grid_snap_spacing_mm),
             &copy_preview,
+            self.curve_draft.as_ref(),
         );
         if self.interaction_mode == InteractionMode::Select {
             if let Some(origin) =
@@ -3946,7 +4187,7 @@ impl CadApp {
                     ui.label(egui::RichText::new("Command:").strong().color(ACCENT));
                     let response = ui.add(
                         egui::TextEdit::singleline(&mut self.command_line)
-                            .hint_text("Box · Move dx dy dz · Rotate x y z · Scale factor · Undo")
+                            .hint_text("Box · Line (click endpoints) · Polyline · Move · Undo")
                             .desired_width(f32::INFINITY),
                     );
                     submitted = response.lost_focus()
@@ -3972,7 +4213,21 @@ impl CadApp {
         let arguments: Vec<_> = words.collect();
         match verb.as_str() {
             "undo" if arguments.is_empty() => {
-                self.undo_scene_edit();
+                if !self.undo_curve_draft_point() {
+                    self.undo_scene_edit();
+                }
+                return;
+            }
+            "finish" if arguments.is_empty() => {
+                self.finish_curve_draft();
+                return;
+            }
+            "cancel" if arguments.is_empty() => {
+                if self.curve_draft.take().is_some() {
+                    self.set_status("Curve draft cancelled.", false);
+                } else if self.interaction_mode == InteractionMode::Copy {
+                    self.finish_interactive_copy();
+                }
                 return;
             }
             "redo" if arguments.is_empty() => {
@@ -3981,6 +4236,7 @@ impl CadApp {
             }
             "select" if arguments.is_empty() => {
                 self.copy_session = None;
+                self.curve_draft = None;
                 self.interaction_mode = InteractionMode::Select;
                 self.cancel_gumball_transform();
                 self.set_status(
@@ -4005,6 +4261,7 @@ impl CadApp {
             }
             "place" if arguments.is_empty() => {
                 self.copy_session = None;
+                self.curve_draft = None;
                 if self.selected_object_id.is_some() {
                     self.transform.translation_mm = [0.0; 3];
                 }
@@ -4184,7 +4441,7 @@ impl CadApp {
                     return;
                 }
                 self.set_status(
-                    "Unknown command. Try a tool name, Select, Copy, Move, Rotate, Scale, Undo, Redo, Top, Fit, or Save.",
+                    "Unknown command. Try a tool name, Select, Copy, Move, Rotate, Scale, Finish, Undo, Redo, Top, Fit, or Save.",
                     true,
                 );
                 return;
@@ -4488,6 +4745,15 @@ impl SceneCamera {
                 self.view_plane_point(pointer)
             }
             ViewPreset::Top | ViewPreset::Isometric => self.workplane_point(pointer),
+        }
+    }
+
+    fn construction_plane_basis(self) -> ([f64; 3], [f64; 3]) {
+        match self.preset {
+            ViewPreset::Top | ViewPreset::Isometric => ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            ViewPreset::Front | ViewPreset::Right | ViewPreset::Custom => {
+                (self.right.map(f64::from), self.up.map(f64::from))
+            }
         }
     }
 
@@ -5112,6 +5378,57 @@ fn euler_from_rotation_matrix(matrix: RotationMatrix) -> [f64; 3] {
     [x.to_degrees(), y.to_degrees(), z.to_degrees()]
 }
 
+fn dot_f64(left: [f64; 3], right: [f64; 3]) -> f64 {
+    left[0] * right[0] + left[1] * right[1] + left[2] * right[2]
+}
+
+fn curve_model_from_draft(draft: &CurveDraft) -> Result<PrimitiveModel, Box<dyn Error>> {
+    if !draft.can_finish() {
+        return Err("curve draft does not have enough distinct points".into());
+    }
+    let origin = draft.points_mm[0];
+    let local_points: Vec<[f64; 2]> = draft
+        .points_mm
+        .iter()
+        .map(|point| {
+            let relative = std::array::from_fn(|axis| point[axis] - origin[axis]);
+            [
+                dot_f64(relative, draft.plane_right),
+                dot_f64(relative, draft.plane_up),
+            ]
+        })
+        .collect();
+    let right = draft.plane_right;
+    let up = draft.plane_up;
+    let normal = [
+        right[1] * up[2] - right[2] * up[1],
+        right[2] * up[0] - right[0] * up[2],
+        right[0] * up[1] - right[1] * up[0],
+    ];
+    let rotation = std::array::from_fn(|row| [right[row], up[row], normal[row]]);
+    let transform = TransformParams {
+        translation_mm: origin,
+        rotation_deg: euler_from_rotation_matrix(rotation),
+        ..TransformParams::IDENTITY
+    };
+    let model = PrimitiveModel::new(draft.kind, [0.0; 3])?.with_transform(transform)?;
+    match draft.kind {
+        PrimitiveKind::LineCurve => {
+            let line = LineFeature::new(local_points[0], local_points[1])?;
+            model.with_line(Some(line))
+        }
+        PrimitiveKind::OpenPolylineCurve => {
+            let polyline = OpenPolylineFeature::from_points(&local_points)?;
+            model.with_open_polyline(Some(polyline))
+        }
+        PrimitiveKind::PolylineCurve => {
+            let profile = PolygonProfile::from_points(&local_points)?;
+            model.with_profile(profile)
+        }
+        _ => Err("only line and polyline curve tools accept viewport point drawing".into()),
+    }
+}
+
 fn translate_scene_item(item: &mut SceneItem, delta_mm: [f64; 3]) -> bool {
     if delta_mm.iter().all(|delta| delta.abs() <= f64::EPSILON) {
         return false;
@@ -5637,6 +5954,56 @@ fn draw_construction_grid(
     }
 }
 
+fn draw_curve_draft(
+    painter: &egui::Painter,
+    camera: SceneCamera,
+    draft: &CurveDraft,
+    hover_position: Option<SnappedPoint>,
+) {
+    let mut points = draft.points_mm.clone();
+    if let Some(target) = hover_position {
+        let target = draft.project_to_plane(target.position_mm);
+        let last = *points.last().expect("a curve draft has a first point");
+        if target
+            .iter()
+            .zip(last)
+            .map(|(target, last)| (target - last).powi(2))
+            .sum::<f64>()
+            > 1e-16
+        {
+            points.push(target);
+        }
+    }
+    let projected: Vec<_> = points
+        .iter()
+        .map(|point| camera.project(point.map(|value| value as f32)).position)
+        .collect();
+    let stroke = Stroke::new(2.2, Color32::from_rgb(100, 206, 235));
+    for segment in projected.windows(2) {
+        painter.line_segment([segment[0], segment[1]], stroke);
+    }
+
+    if draft.kind == PrimitiveKind::PolylineCurve && draft.points_mm.len() >= 3 {
+        if let (Some(last), Some(first)) = (projected.last().copied(), projected.first().copied()) {
+            let closing = Stroke::new(1.5, Color32::from_rgb(255, 194, 94));
+            if points.len() > draft.points_mm.len() {
+                let target = projected[projected.len() - 1];
+                painter.line_segment([target, first], closing);
+            } else {
+                painter.line_segment([last, first], closing);
+            }
+        }
+    }
+    for (index, point) in projected.iter().enumerate() {
+        let color = if index == 0 {
+            Color32::from_rgb(255, 194, 94)
+        } else {
+            Color32::from_rgb(100, 206, 235)
+        };
+        painter.circle_filled(*point, if index == 0 { 4.0 } else { 3.0 }, color);
+    }
+}
+
 fn draw_scene_preview(
     painter: &egui::Painter,
     rect: egui::Rect,
@@ -5649,6 +6016,7 @@ fn draw_scene_preview(
     wireframe: bool,
     grid_snap_spacing_mm: Option<f64>,
     copy_preview: &CopyViewportPreview,
+    curve_draft: Option<&CurveDraft>,
 ) {
     painter.rect_filled(
         rect,
@@ -5788,7 +6156,11 @@ fn draw_scene_preview(
         }
     }
 
-    if objects.is_empty() && copy_preview.objects.is_empty() {
+    if let Some(draft) = curve_draft {
+        draw_curve_draft(painter, camera, draft, hover_position);
+    }
+
+    if objects.is_empty() && copy_preview.objects.is_empty() && curve_draft.is_none() {
         painter.text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
@@ -5852,6 +6224,19 @@ fn draw_scene_preview(
                     } else {
                         "Copy base"
                     }
+                } else if let Some(draft) = curve_draft {
+                    match draft.kind {
+                        PrimitiveKind::LineCurve => {
+                            if draft.points_mm.len() == 1 {
+                                "Line endpoint"
+                            } else {
+                                "Line"
+                            }
+                        }
+                        PrimitiveKind::OpenPolylineCurve => "Polyline point",
+                        PrimitiveKind::PolylineCurve => "Profile point",
+                        _ => active_kind.display_name(),
+                    }
                 } else {
                     active_kind.display_name()
                 },
@@ -5863,10 +6248,22 @@ fn draw_scene_preview(
         );
     }
     let instruction = match mode {
-        InteractionMode::Place => format!(
-            "Place {} · click to add · Esc to select · right-drag to orbit",
-            active_kind.display_name()
-        ),
+        InteractionMode::Place => match curve_draft.map(|draft| draft.kind) {
+            Some(PrimitiveKind::LineCurve) => {
+                "Line · click start, then endpoint · Ctrl+Z removes a point".to_owned()
+            }
+            Some(PrimitiveKind::OpenPolylineCurve) => {
+                "Open polyline · click vertices · Enter or Finish curve to complete".to_owned()
+            }
+            Some(PrimitiveKind::PolylineCurve) => {
+                "Closed polyline · click 3+ profile points · Enter or Finish curve to complete"
+                    .to_owned()
+            }
+            _ => format!(
+                "Place {} · click to add · Esc to select · right-drag to orbit",
+                active_kind.display_name()
+            ),
+        },
         InteractionMode::Copy => {
             "Copy · click base, then target · click again to repeat · Esc to finish".to_owned()
         }
@@ -8302,6 +8699,129 @@ mod preview_tests {
         app.finish_interactive_copy();
         assert_eq!(app.interaction_mode, InteractionMode::Select);
         assert_eq!(app.selected_object_ids, BTreeSet::from([1, 2]));
+    }
+
+    #[test]
+    fn viewport_line_drafts_map_to_each_construction_plane() {
+        let kernel = openjewelcad_cad_ffi::Kernel::from_environment().unwrap();
+        for preset in [
+            ViewPreset::Top,
+            ViewPreset::Front,
+            ViewPreset::Right,
+            ViewPreset::Custom,
+        ] {
+            let mut view = ViewportCameraState::for_preset(preset);
+            if preset == ViewPreset::Custom {
+                view.yaw = 0.73;
+                view.elevation = 0.37;
+            }
+            let camera = scene_camera(
+                egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0)),
+                &[],
+                view,
+            );
+            let (plane_right, plane_up) = camera.construction_plane_basis();
+            let start = camera.construction_plane_point([2.0, -3.0]).map(f64::from);
+            let end = camera.construction_plane_point([8.0, 4.0]).map(f64::from);
+            let draft = CurveDraft {
+                kind: PrimitiveKind::LineCurve,
+                view_index: 0,
+                plane_right,
+                plane_up,
+                points_mm: vec![start, end],
+            };
+
+            let model = curve_model_from_draft(&draft).unwrap();
+            let line = model.line.unwrap();
+            assert_eq!(line.start_mm, [0.0, 0.0]);
+            assert!((line.end_mm[0] - 6.0).abs() < 1e-5);
+            assert!((line.end_mm[1] - 7.0).abs() < 1e-5);
+            let rotation = rotation_matrix_from_euler(model.transform.rotation_deg);
+            let endpoint_local = [line.end_mm[0], line.end_mm[1], 0.0];
+            let endpoint_rotated = apply_rotation_matrix(rotation, endpoint_local);
+            let endpoint_world: [f64; 3] = std::array::from_fn(|axis| {
+                model.transform.translation_mm[axis] + endpoint_rotated[axis]
+            });
+            assert!(
+                endpoint_world
+                    .iter()
+                    .zip(end)
+                    .all(|(actual, expected)| (actual - expected).abs() < 1e-5),
+                "line was not reconstructed on the {preset:?} construction plane"
+            );
+            let shape = model.create_shape(&kernel).unwrap();
+            assert!(shape.is_valid().unwrap());
+            assert!((shape.length_mm().unwrap() - 85.0_f64.sqrt()).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn viewport_clicks_create_editable_line_and_polyline_scene_objects() {
+        let camera = scene_camera(
+            egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0)),
+            &[],
+            ViewportCameraState::for_preset(ViewPreset::Top),
+        );
+        let mut app = CadApp::new();
+        app.kind = PrimitiveKind::LineCurve;
+        app.interaction_mode = InteractionMode::Place;
+        app.handle_tool_viewport_click([1.0, 2.0, 0.0], camera, 0);
+        assert!(app.scene_objects.is_empty());
+        assert_eq!(app.curve_draft.as_ref().unwrap().points_mm.len(), 1);
+        app.handle_tool_viewport_click([4.0, 6.0, 0.0], camera, 0);
+        assert_eq!(app.scene_objects.len(), 1);
+        let line = app.scene_objects[0].data.model;
+        assert_eq!(line.kind, PrimitiveKind::LineCurve);
+        assert_eq!(line.transform.translation_mm, [1.0, 2.0, 0.0]);
+        assert_eq!(line.line.unwrap().start_mm, [0.0, 0.0]);
+        assert_eq!(line.line.unwrap().end_mm, [3.0, 4.0]);
+        assert!(app.curve_draft.is_none());
+
+        app.undo_scene_edit();
+        assert!(app.scene_objects.is_empty());
+        app.redo_scene_edit();
+        assert_eq!(app.scene_objects.len(), 1);
+
+        app.kind = PrimitiveKind::OpenPolylineCurve;
+        app.interaction_mode = InteractionMode::Place;
+        app.handle_tool_viewport_click([0.0, 0.0, 0.0], camera, 0);
+        app.handle_tool_viewport_click([5.0, 0.0, 0.0], camera, 0);
+        app.handle_tool_viewport_click([5.0, 5.0, 0.0], camera, 0);
+        app.finish_curve_draft();
+        assert_eq!(app.scene_objects.len(), 2);
+        let polyline = app.scene_objects[1].data.model;
+        assert_eq!(polyline.kind, PrimitiveKind::OpenPolylineCurve);
+        assert_eq!(
+            polyline.open_polyline.unwrap().points(),
+            &[[0.0, 0.0], [5.0, 0.0], [5.0, 5.0]]
+        );
+        assert!(app.curve_draft.is_none());
+        let kernel = openjewelcad_cad_ffi::Kernel::from_environment().unwrap();
+        let shape = polyline.create_shape(&kernel).unwrap();
+        assert!(shape.is_valid().unwrap());
+        assert!((shape.length_mm().unwrap() - 10.0).abs() < 1e-4);
+
+        app.kind = PrimitiveKind::PolylineCurve;
+        app.interaction_mode = InteractionMode::Place;
+        app.handle_tool_viewport_click([0.0, 0.0, 0.0], camera, 0);
+        app.handle_tool_viewport_click([6.0, 0.0, 0.0], camera, 0);
+        app.handle_tool_viewport_click([0.0, 8.0, 0.0], camera, 0);
+        app.finish_curve_draft();
+        assert_eq!(app.scene_objects.len(), 3);
+        let closed = app.scene_objects[2].data.model;
+        assert_eq!(closed.kind, PrimitiveKind::PolylineCurve);
+        let shape = closed.create_shape(&kernel).unwrap();
+        assert!(shape.is_valid().unwrap());
+        assert!((shape.length_mm().unwrap() - 24.0).abs() < 1e-4);
+
+        let document = SceneDocument {
+            next_object_id: app.next_object_id,
+            objects: app.scene_objects.iter().map(|item| item.data).collect(),
+        };
+        assert_eq!(
+            SceneDocument::parse(&document.serialize().unwrap()).unwrap(),
+            document
+        );
     }
 
     #[test]

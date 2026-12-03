@@ -328,3 +328,11 @@ Record accepted decisions here. Proposed items remain open until reviewed; do no
 - **Reason:** Designers need both point-driven placement and quick repeat copies for stones, prongs, and related parts while keeping each copy independently editable.
 - **Trade-off:** Ctrl+D uses a 1 mm world-X offset, or the active grid spacing if larger; users can enter a precise vector with `Copy dx dy dz`. Interactive base and target points use the active viewport's construction plane and its enabled grid or curve-vertex snaps.
 - **Validation:** CLI UI tests cover mirrored offsets, live non-mutating preview, repeated group placements, per-placement undo/redo, stable IDs, and scene serialization round-trip; the CLI test suite and Windows Release build are run.
+
+## TD-042 — Draw basic curves from viewport points
+
+- **Status:** Implemented for lines, open polylines, and closed polyline profiles
+- **Decision:** Selecting one of these tools starts a viewport point-drawing command. Line completes after two points; open polylines and closed profiles accept successive vertices until Enter, double-click, or Finish curve. F9/F3 snaps apply to each point, Ctrl+Z removes the latest draft point, and Escape cancels the draft. Store points in local XY coordinates and orient the feature with a transform derived from the starting viewport's construction-plane basis, preserving the existing versioned feature schema.
+- **Reason:** Basic curve creation should happen directly in the modeling view and feed existing profile, surface, and solid workflows without requiring users to enter every vertex in a side panel.
+- **Trade-off:** A draft stays bound to the viewport where its first point was set. Editing curves as a full constraint sketch, arbitrary 3D splines, and multi-curve topology operations remain future work.
+- **Validation:** CLI UI tests cover point collection, construction-plane mapping across Top/Front/Right/custom views, OCCT shape validity and lengths, undo/redo, and project serialization round-trip.
