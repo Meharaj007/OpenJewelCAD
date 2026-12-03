@@ -112,6 +112,7 @@ struct CadApp {
     selected_object_ids: BTreeSet<u64>,
     interaction_mode: InteractionMode,
     dragging_object_id: Option<u64>,
+    dragging_gumball_axis: Option<usize>,
     kind: PrimitiveKind,
     parameters_mm: [f64; 3],
     profile: PolygonProfile,
@@ -193,6 +194,7 @@ impl CadApp {
             selected_object_ids: BTreeSet::new(),
             interaction_mode: InteractionMode::Select,
             dragging_object_id: None,
+            dragging_gumball_axis: None,
             kind: PrimitiveKind::Box,
             parameters_mm: PrimitiveKind::Box.defaults(),
             profile: PolygonProfile::default(),
@@ -254,6 +256,7 @@ impl CadApp {
         self.clear_scene_selection();
         self.interaction_mode = InteractionMode::Select;
         self.dragging_object_id = None;
+        self.dragging_gumball_axis = None;
         self.reset_editor_tool();
         self.reset_view();
         self.project_path.clear();
@@ -295,6 +298,7 @@ impl CadApp {
                 self.clear_scene_selection();
                 self.interaction_mode = InteractionMode::Select;
                 self.dragging_object_id = None;
+                self.dragging_gumball_axis = None;
                 if let Some(id) = self.scene_objects.first().map(|item| item.data.id) {
                     self.load_scene_item_into_editor(id);
                 } else {
@@ -337,6 +341,7 @@ impl CadApp {
                 self.clear_scene_selection();
                 self.interaction_mode = InteractionMode::Select;
                 self.dragging_object_id = None;
+                self.dragging_gumball_axis = None;
                 self.reset_editor_tool();
                 self.reset_view();
                 self.project_path = path.to_string_lossy().into_owned();
@@ -654,6 +659,7 @@ impl CadApp {
         self.selected_object_id = Some(id);
         self.interaction_mode = InteractionMode::Select;
         self.dragging_object_id = None;
+        self.dragging_gumball_axis = None;
         self.kind = model.kind;
         self.parameters_mm = model.values();
         self.profile = model.profile;
@@ -2241,6 +2247,7 @@ impl CadApp {
             }
             self.interaction_mode = InteractionMode::Place;
             self.clear_scene_selection();
+            self.dragging_gumball_axis = None;
             return;
         }
         let circle_radius = self.parameters_mm[0];
@@ -2258,6 +2265,7 @@ impl CadApp {
         self.transform = TransformParams::IDENTITY;
         self.clear_scene_selection();
         self.interaction_mode = InteractionMode::Place;
+        self.dragging_gumball_axis = None;
         self.revolution_angle_deg =
             if uses_surface_revolution(previous_kind) && uses_surface_revolution(kind) {
                 previous_revolution_angle_deg
@@ -2460,7 +2468,7 @@ impl CadApp {
             ui.heading("Viewport");
             ui.label(
                 egui::RichText::new(match self.interaction_mode {
-                    InteractionMode::Select => "Select · drag object to move",
+                    InteractionMode::Select => "Select · drag object or use X/Y/Z gumball",
                     InteractionMode::Place => "Place · click canvas to add another",
                 })
                 .small()
@@ -2617,15 +2625,27 @@ impl CadApp {
         {
             self.active_view = index;
             if let Some(pointer) = response.interact_pointer_pos() {
-                if let Some(id) = pick_scene_object(&self.scene_objects, pointer, camera) {
+                let gizmo_axis =
+                    scene_selection_origin(&self.scene_objects, &self.selected_object_ids)
+                        .and_then(|origin| gumball_axis_at(camera, origin, pointer));
+                if let Some(axis) = gizmo_axis {
+                    self.dragging_gumball_axis = Some(axis);
+                    self.dragging_object_id = None;
+                    self.set_status(
+                        format!("Gumball · moving {} axis", gumball_axis_label(axis)),
+                        false,
+                    );
+                } else if let Some(id) = pick_scene_object(&self.scene_objects, pointer, camera) {
                     if additive_selection {
                         self.selected_object_ids.insert(id);
                         self.load_scene_item_properties(id);
                     } else {
                         self.load_scene_item_into_editor(id);
                     }
+                    self.dragging_gumball_axis = None;
                     self.dragging_object_id = Some(id);
                 } else {
+                    self.dragging_gumball_axis = None;
                     self.dragging_object_id = None;
                 }
             }
@@ -2637,6 +2657,17 @@ impl CadApp {
                 state.pan += motion;
                 state.pan.x = state.pan.x.clamp(-rect.width() * 0.4, rect.width() * 0.4);
                 state.pan.y = state.pan.y.clamp(-rect.height() * 0.4, rect.height() * 0.4);
+            } else if response.dragged_by(egui::PointerButton::Primary)
+                && self.interaction_mode == InteractionMode::Select
+                && self.dragging_gumball_axis.is_some()
+            {
+                if let Some(axis) = self.dragging_gumball_axis {
+                    if let Some(amount) = camera.gumball_axis_delta(axis, motion) {
+                        let mut delta = [0.0; 3];
+                        delta[axis] = amount;
+                        self.move_selected_scene_objects(delta);
+                    }
+                }
             } else if response.dragged_by(egui::PointerButton::Primary)
                 && self.interaction_mode == InteractionMode::Select
                 && self.dragging_object_id.is_some()
@@ -2654,6 +2685,7 @@ impl CadApp {
         }
         if response.drag_stopped_by(egui::PointerButton::Primary) {
             self.dragging_object_id = None;
+            self.dragging_gumball_axis = None;
         }
         if response.clicked() {
             self.active_view = index;
@@ -2702,8 +2734,9 @@ impl CadApp {
             } else {
                 None
             };
+        let painter = ui.painter().with_clip_rect(rect);
         draw_scene_preview(
-            &ui.painter().with_clip_rect(rect),
+            &painter,
             rect,
             &self.scene_objects,
             camera,
@@ -2713,6 +2746,13 @@ impl CadApp {
             hover_position,
             self.wireframe,
         );
+        if self.interaction_mode == InteractionMode::Select {
+            if let Some(origin) =
+                scene_selection_origin(&self.scene_objects, &self.selected_object_ids)
+            {
+                draw_gumball(&painter, camera, origin);
+            }
+        }
     }
 
     fn show_status_bar(&self, ui: &mut egui::Ui) {
@@ -2777,6 +2817,7 @@ impl CadApp {
         match verb.as_str() {
             "select" if arguments.is_empty() => {
                 self.interaction_mode = InteractionMode::Select;
+                self.dragging_gumball_axis = None;
                 self.set_status(
                     "Select mode · click an object or type Select <object id>.",
                     false,
@@ -2803,6 +2844,7 @@ impl CadApp {
                 }
                 self.interaction_mode = InteractionMode::Place;
                 self.clear_scene_selection();
+                self.dragging_gumball_axis = None;
                 self.analysis = None;
                 self.preview_mesh = None;
                 self.set_status(
@@ -3246,6 +3288,32 @@ impl SceneCamera {
             ViewPreset::Top | ViewPreset::Isometric => self.workplane_delta(screen_delta),
         }
     }
+
+    fn gumball_axis_segment(self, origin: [f32; 3], axis: usize) -> Option<(Pos2, Pos2)> {
+        if axis >= 3 || self.scale <= f32::EPSILON {
+            return None;
+        }
+        let start = self.project(origin).position;
+        let mut endpoint = origin;
+        endpoint[axis] += (58.0 / self.scale).clamp(1.0, 100_000.0);
+        let end = self.project(endpoint).position;
+        (start.distance(end) >= 18.0).then_some((start, end))
+    }
+
+    fn gumball_axis_delta(self, axis: usize, screen_delta: Vec2) -> Option<f64> {
+        if axis >= 3 {
+            return None;
+        }
+        let start = self.project([0.0; 3]).position;
+        let mut endpoint = [0.0; 3];
+        endpoint[axis] = 1.0;
+        let axis_screen = self.project(endpoint).position - start;
+        let length_squared = axis_screen.length_sq();
+        if length_squared < 0.01 {
+            return None;
+        }
+        Some(f64::from(screen_delta.dot(axis_screen) / length_squared))
+    }
 }
 
 #[derive(Clone)]
@@ -3396,6 +3464,74 @@ fn translate_scene_items(
         }
     }
     moved
+}
+
+fn scene_selection_origin(objects: &[SceneItem], selected_ids: &BTreeSet<u64>) -> Option<[f32; 3]> {
+    let mut center = [0.0; 3];
+    let mut count = 0usize;
+    for item in objects
+        .iter()
+        .filter(|item| selected_ids.contains(&item.data.id))
+    {
+        for (axis, coordinate) in item
+            .data
+            .model
+            .transform
+            .translation_mm
+            .into_iter()
+            .enumerate()
+        {
+            center[axis] += coordinate as f32;
+        }
+        count += 1;
+    }
+    (count > 0).then(|| center.map(|coordinate| coordinate / count as f32))
+}
+
+fn gumball_axis_label(axis: usize) -> &'static str {
+    ["X", "Y", "Z"].get(axis).copied().unwrap_or("?")
+}
+
+fn gumball_axis_color(axis: usize) -> Color32 {
+    match axis {
+        0 => Color32::from_rgb(237, 94, 88),
+        1 => Color32::from_rgb(93, 203, 128),
+        _ => Color32::from_rgb(94, 157, 245),
+    }
+}
+
+fn gumball_axis_at(camera: SceneCamera, origin: [f32; 3], pointer: Pos2) -> Option<usize> {
+    (0..3)
+        .filter_map(|axis| {
+            let (start, end) = camera.gumball_axis_segment(origin, axis)?;
+            let hit_start = start + (end - start).normalized() * 10.0;
+            let distance = distance_to_segment(pointer, hit_start, end);
+            (distance <= 9.0).then_some((axis, distance))
+        })
+        .min_by(|left, right| left.1.total_cmp(&right.1))
+        .map(|(axis, _)| axis)
+}
+
+fn draw_gumball(painter: &egui::Painter, camera: SceneCamera, origin: [f32; 3]) {
+    let center = camera.project(origin).position;
+    for axis in 0..3 {
+        let Some((start, end)) = camera.gumball_axis_segment(origin, axis) else {
+            continue;
+        };
+        let color = gumball_axis_color(axis);
+        painter.line_segment([start, end], Stroke::new(3.0, color));
+        painter.circle_filled(end, 4.5, color);
+        let direction = (end - start).normalized();
+        painter.text(
+            end + direction * 12.0,
+            egui::Align2::CENTER_CENTER,
+            gumball_axis_label(axis),
+            egui::FontId::proportional(12.0),
+            color,
+        );
+    }
+    painter.circle_filled(center, 5.5, Color32::WHITE);
+    painter.circle_stroke(center, 7.0, Stroke::new(1.5, Color32::from_rgb(19, 24, 31)));
 }
 
 fn draw_scene_preview(
@@ -5072,6 +5208,28 @@ mod preview_tests {
         for (actual, expected) in actual.into_iter().zip(expected) {
             assert!((actual - expected).abs() < 1e-5);
         }
+    }
+
+    #[test]
+    fn gumball_handles_pick_and_translate_along_a_world_axis() {
+        let rect = egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0));
+        let camera = scene_camera(
+            rect,
+            &[],
+            ViewportCameraState::for_preset(ViewPreset::Front),
+        );
+        let origin = [0.0, 0.0, 0.0];
+        let (start, end) = camera.gumball_axis_segment(origin, 0).unwrap();
+        let handle_point = start + (end - start) * 0.7;
+        assert_eq!(gumball_axis_at(camera, origin, handle_point), Some(0));
+        assert_eq!(gumball_axis_at(camera, origin, start), None);
+
+        let unit_axis =
+            camera.project([1.0, 0.0, 0.0]).position - camera.project([0.0, 0.0, 0.0]).position;
+        let screen_drag = unit_axis * 3.5;
+        let amount = camera.gumball_axis_delta(0, screen_drag).unwrap();
+        assert!((amount - 3.5).abs() < 1e-5);
+        assert!(camera.gumball_axis_segment(origin, 1).is_none());
     }
 
     #[test]

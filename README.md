@@ -28,6 +28,7 @@ Current implementation:
 - A Rust desktop app that opens to a project manager with create/open actions, a persisted recent-project list, and a folder browser for `.ojcad` files.
 - A modern dark editor workspace with a left primitive toolbox, an object list, and a fitted central viewport. Switch between one large view and a four-view Top/Front/Right/Perspective layout with independent camera navigation.
 - A multi-object canvas workflow: choose a tool and click a viewport repeatedly to place objects on its construction plane, Ctrl-click objects in the viewport or object list to build a group selection, then drag or use `Move dx dy dz` to transform the group along the active view's axes.
+- A viewport move gumball with color-coded X/Y/Z handles for constrained single-object or group translation; dragging a handle moves the selection along that world axis.
 - A safe new-canvas workflow: use **New** or **Ctrl+N** to reset the modeling tools and start blank; when the scene contains objects, choose to save, discard, or cancel first.
 - A persistent CAD command bar: enter a tool name with optional dimensions (for example, `Box 10 10 2`), then click the viewport to place it; use `Select 3`, `Move 1 0 0`, `Top`, `Fit`, `Wireframe`, `Shaded`, or `Save` for common editing actions.
 - World-plane mirror controls for the model and Boolean tool, with live preview, exact OCCT regeneration, and saved mirror settings.

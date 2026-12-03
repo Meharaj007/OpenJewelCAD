@@ -45,7 +45,7 @@ The complete command catalog, dependency mapping, test expectations, and user-re
 - Main window, viewport, object selection, properties, command feedback, and background job progress/cancellation.
 - Confirm the UI remains responsive during a representative long operation.
 
-**Progress:** Users can repeatedly place the active tool on the XY workplane, select scene objects from the viewport or object list, move them by dragging or numeric transforms, and save/reopen multi-object scenes. Background task progress/cancellation and long-operation responsiveness remain open.
+**Progress:** Users can repeatedly place the active tool on viewport construction planes, select scene objects from the viewport or object list, translate single or grouped selections by free dragging, an X/Y/Z move gumball, or numeric transforms, and save/reopen multi-object scenes. Background task progress/cancellation and long-operation responsiveness remain open.
 
 **Exit:** a reviewer can create, edit, save, reopen, and inspect a basic model.
 

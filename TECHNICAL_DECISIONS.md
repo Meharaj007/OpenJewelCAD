@@ -254,5 +254,13 @@ Record accepted decisions here. Proposed items remain open until reviewed; do no
 - **Status:** Implemented for click selection
 - **Decision:** Keep one active object for property editing and measurement, while storing a set of selected object IDs for viewport highlighting and group movement. Ctrl-click toggles membership in the viewport or object list. Dragging or the `Move dx dy dz` command translates the whole selection.
 - **Reason:** Designers routinely position related stones, prongs, and setting parts together while retaining per-object parametric properties.
-- **Trade-off:** Selection is click-based and movement is translation-only; box selection, rotation/scale of groups, and a gumball are not implemented.
+- **Trade-off:** Selection is click-based and the gumball currently constrains translation to world X/Y/Z; box selection and gumball rotation/scale remain unimplemented.
 - **Validation:** Rust tests verify that group translation updates every selected object's saved transform and preview coordinates while leaving unselected objects unchanged; the full CLI suite is run for this change.
+
+## TD-033 — Add a world-axis move gumball
+
+- **Status:** Implemented for single and group translation
+- **Decision:** Show color-coded world X, Y, and Z move handles at the average transform origin of the selected objects in each viewport. Dragging a handle projects pointer motion onto that axis and translates the entire selection; free dragging and numeric movement remain available.
+- **Reason:** Axis-constrained viewport movement makes precise object placement direct and familiar to CAD users.
+- **Trade-off:** This gumball only translates. Rotation, scaling, plane handles, snapping, and box selection remain future work.
+- **Validation:** UI geometry tests cover visible-axis picking, axis-constrained screen-to-world deltas, and hidden axes; the full CLI test suite and Release build are run.
