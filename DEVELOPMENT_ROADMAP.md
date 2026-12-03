@@ -38,14 +38,14 @@ The complete command catalog, dependency mapping, test expectations, and user-re
 
 **Exit:** edits survive save/load and recovery; dependent features regenerate deterministically in tests.
 
-**Progress:** Desktop projects now save ordered scene objects with stable IDs, editable version 21 feature definitions, empty scenes, and version 1–21 migration. The full dependency graph, transactions, recovery snapshots, and undo/redo remain open.
+**Progress:** Desktop projects now save ordered scene objects with stable IDs, editable version 21 feature definitions, empty scenes, and version 1–21 migration. The editor also has bounded session undo/redo for scene placement, deletion, regeneration, and translation. The full dependency graph, persistent feature history, transactions, and recovery snapshots remain open.
 
 ## Gate 4 — Usable desktop workflow
 
 - Main window, viewport, object selection, properties, command feedback, and background job progress/cancellation.
 - Confirm the UI remains responsive during a representative long operation.
 
-**Progress:** Users can repeatedly place the active tool on viewport construction planes, select scene objects from the viewport or object list, translate single or grouped selections by free dragging, an X/Y/Z move gumball, or numeric transforms, and save/reopen multi-object scenes. Background task progress/cancellation and long-operation responsiveness remain open.
+**Progress:** Users can repeatedly place the active tool on viewport construction planes, select scene objects from the viewport or object list, translate single or grouped selections by free dragging, an X/Y/Z move gumball, or numeric transforms, undo and redo common scene edits, and save/reopen multi-object scenes. Background task progress/cancellation and long-operation responsiveness remain open.
 
 **Exit:** a reviewer can create, edit, save, reopen, and inspect a basic model.
 

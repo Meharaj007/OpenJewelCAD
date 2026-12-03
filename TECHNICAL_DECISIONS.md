@@ -230,7 +230,7 @@ Record accepted decisions here. Proposed items remain open until reviewed; do no
 - **Status:** Implemented for the initial desktop scene workflow
 - **Decision:** Desktop `.ojcad` files use a version 22 scene envelope containing ordered objects with stable numeric IDs and the existing editable version 21 feature parameters. Versions 1–21 load as one scene object. The active tool places additional objects on the XY workplane; viewport picking and the object list select an object, and drag or numeric transform edits move it. Geometry remains owned by the OCCT kernel behind the Rust wrapper; tessellation is derived preview data.
 - **Reason:** A CAD project needs a persistent scene where users can place and edit more than one model without replacing prior work.
-- **Trade-off:** The first scene format has independent objects rather than a full dependency graph, shared feature history, layers, undo/redo, or cross-object constraints. The command-line editor remains single-object and writes version 21 files.
+- **Trade-off:** The first scene format has independent objects rather than a full dependency graph, shared feature history, layers, or cross-object constraints. Desktop undo/redo is bounded to common session edits; the command-line editor remains single-object and writes version 21 files.
 - **Validation:** CLI tests cover empty and multi-object round trips, stable IDs after deletion, legacy single-object migration, workplane projection, and scene picking; the desktop Release build and OCCT-backed CLI suite were verified.
 
 ## TD-030 — Add a typed CAD command bar
@@ -238,7 +238,7 @@ Record accepted decisions here. Proposed items remain open until reviewed; do no
 - **Status:** Implemented for the initial viewport workflow
 - **Decision:** Keep a single-line command bar visible in the editor. Map known tool names and fixed editing commands to typed Rust actions; accept optional millimetre dimensions for tools, selection by stable object ID, numeric movement, view presets, display mode, fit, and save.
 - **Reason:** A command-driven workflow makes common CAD actions quick to repeat while keeping the viewport as the place to position new geometry.
-- **Trade-off:** This first version is a fixed command set without command history, macros, arbitrary scripting, undo/redo, or Rhino command aliases beyond the tool names.
+- **Trade-off:** This first version is a fixed command set without command history, macros, arbitrary scripting, or Rhino command aliases beyond the tool names. Scene undo/redo is available through fixed commands but does not record command text.
 - **Validation:** A Windows Release build completed after the command bar was added. Desktop interaction still needs a live UI walkthrough.
 
 ## TD-031 — Provide a four-view CAD layout
@@ -264,3 +264,11 @@ Record accepted decisions here. Proposed items remain open until reviewed; do no
 - **Reason:** Axis-constrained viewport movement makes precise object placement direct and familiar to CAD users.
 - **Trade-off:** This gumball only translates. Rotation, scaling, plane handles, snapping, and box selection remain future work.
 - **Validation:** UI geometry tests cover visible-axis picking, axis-constrained screen-to-world deltas, and hidden axes; the full CLI test suite and Release build are run.
+
+## TD-034 — Add bounded session undo/redo for scene edits
+
+- **Status:** Implemented for common object edits
+- **Decision:** Keep a 48-step in-memory command stack for object placement, deletion, regeneration, and translation. Store model data for add/delete/rebuild operations and per-object translation deltas for moves. Clear history when creating or opening a project; expose undo/redo through Ctrl+Z/Ctrl+Y, command-bar commands, and toolbar buttons.
+- **Reason:** CAD users need to recover from common editing mistakes without restarting a scene, while keeping undo responsive for group moves.
+- **Trade-off:** History is session-only and does not yet cover every property edit or persist with the project. A full transaction/feature-history system remains a separate architecture milestone.
+- **Validation:** Rust tests cover reversible group translations and scene-command application; all CLI tests and the Windows Release build are run.

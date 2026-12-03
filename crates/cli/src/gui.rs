@@ -17,6 +17,7 @@ const SURFACE: Color32 = Color32::from_rgb(24, 29, 37);
 const CARD: Color32 = Color32::from_rgb(30, 36, 46);
 const EDGE: Color32 = Color32::from_rgb(54, 64, 78);
 const ACCENT: Color32 = Color32::from_rgb(71, 190, 170);
+const MAX_SCENE_HISTORY_STEPS: usize = 48;
 
 pub(super) fn launch() -> eframe::Result {
     let options = eframe::NativeOptions {
@@ -98,10 +99,82 @@ enum InteractionMode {
     Place,
 }
 
+#[derive(Clone)]
 struct SceneItem {
     data: SceneObjectData,
     mesh: PreviewMesh,
     analysis: Option<ShapeAnalysis>,
+}
+
+#[derive(Clone)]
+enum SceneEdit {
+    Add {
+        index: usize,
+        object: SceneObjectData,
+    },
+    Delete {
+        index: usize,
+        object: SceneObjectData,
+    },
+    Replace {
+        before: SceneObjectData,
+        after: SceneObjectData,
+    },
+    Move {
+        deltas: Vec<(u64, [f64; 3])>,
+    },
+}
+
+impl SceneEdit {
+    fn apply(&self, scene_objects: &mut Vec<SceneItem>, forward: bool) {
+        match self {
+            Self::Add { index, object } => {
+                if forward {
+                    insert_scene_object(scene_objects, *index, *object);
+                } else {
+                    remove_scene_object(scene_objects, object.id);
+                }
+            }
+            Self::Delete { index, object } => {
+                if forward {
+                    remove_scene_object(scene_objects, object.id);
+                } else {
+                    insert_scene_object(scene_objects, *index, *object);
+                }
+            }
+            Self::Replace { before, after } => {
+                let target = if forward { *after } else { *before };
+                if let Some(index) = scene_objects
+                    .iter()
+                    .position(|item| item.data.id == target.id)
+                {
+                    scene_objects[index] = scene_item_from_model(target);
+                }
+            }
+            Self::Move { deltas } => {
+                let direction = if forward { 1.0 } else { -1.0 };
+                for (id, delta) in deltas {
+                    if let Some(item) = scene_objects.iter_mut().find(|item| item.data.id == *id) {
+                        translate_scene_item(item, delta.map(|amount| amount * direction));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn insert_scene_object(scene_objects: &mut Vec<SceneItem>, index: usize, object: SceneObjectData) {
+    if scene_objects.iter().any(|item| item.data.id == object.id) {
+        return;
+    }
+    let index = index.min(scene_objects.len());
+    scene_objects.insert(index, scene_item_from_model(object));
+}
+
+fn remove_scene_object(scene_objects: &mut Vec<SceneItem>, id: u64) {
+    if let Some(index) = scene_objects.iter().position(|item| item.data.id == id) {
+        scene_objects.remove(index);
+    }
 }
 
 struct CadApp {
@@ -113,6 +186,9 @@ struct CadApp {
     interaction_mode: InteractionMode,
     dragging_object_id: Option<u64>,
     dragging_gumball_axis: Option<usize>,
+    pending_drag_start: Option<Vec<(u64, [f64; 3])>>,
+    undo_stack: Vec<SceneEdit>,
+    redo_stack: Vec<SceneEdit>,
     kind: PrimitiveKind,
     parameters_mm: [f64; 3],
     profile: PolygonProfile,
@@ -195,6 +271,9 @@ impl CadApp {
             interaction_mode: InteractionMode::Select,
             dragging_object_id: None,
             dragging_gumball_axis: None,
+            pending_drag_start: None,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
             kind: PrimitiveKind::Box,
             parameters_mm: PrimitiveKind::Box.defaults(),
             profile: PolygonProfile::default(),
@@ -253,6 +332,7 @@ impl CadApp {
     fn new_project(&mut self) {
         self.scene_objects.clear();
         self.next_object_id = 1;
+        self.clear_scene_history();
         self.clear_scene_selection();
         self.interaction_mode = InteractionMode::Select;
         self.dragging_object_id = None;
@@ -276,6 +356,113 @@ impl CadApp {
         }
     }
 
+    fn clear_scene_history(&mut self) {
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.pending_drag_start = None;
+    }
+
+    fn record_scene_edit(&mut self, edit: SceneEdit) {
+        self.undo_stack.push(edit);
+        if self.undo_stack.len() > MAX_SCENE_HISTORY_STEPS {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
+
+    fn start_scene_drag(&mut self) {
+        self.pending_drag_start = Some(
+            self.scene_objects
+                .iter()
+                .filter(|item| self.selected_object_ids.contains(&item.data.id))
+                .map(|item| (item.data.id, item.data.model.transform.translation_mm))
+                .collect(),
+        );
+    }
+
+    fn finish_scene_drag(&mut self) {
+        let Some(before) = self.pending_drag_start.take() else {
+            return;
+        };
+        let deltas: Vec<_> = before
+            .into_iter()
+            .filter_map(|(id, old_translation)| {
+                let item = self.scene_objects.iter().find(|item| item.data.id == id)?;
+                let delta = std::array::from_fn(|axis| {
+                    item.data.model.transform.translation_mm[axis] - old_translation[axis]
+                });
+                delta
+                    .iter()
+                    .any(|amount| amount.abs() > f64::EPSILON)
+                    .then_some((id, delta))
+            })
+            .collect();
+        if !deltas.is_empty() {
+            self.record_scene_edit(SceneEdit::Move { deltas });
+        }
+    }
+
+    fn record_scene_translation(&mut self, ids: &BTreeSet<u64>, delta_mm: [f64; 3]) {
+        if delta_mm.iter().all(|amount| amount.abs() <= f64::EPSILON) {
+            return;
+        }
+        let deltas: Vec<_> = ids
+            .iter()
+            .filter(|id| self.scene_objects.iter().any(|item| item.data.id == **id))
+            .map(|id| (*id, delta_mm))
+            .collect();
+        if !deltas.is_empty() {
+            self.record_scene_edit(SceneEdit::Move { deltas });
+        }
+    }
+
+    fn refresh_editor_after_history(&mut self) {
+        self.selected_object_ids
+            .retain(|id| self.scene_objects.iter().any(|item| item.data.id == *id));
+        if self
+            .selected_object_id
+            .is_some_and(|id| self.selected_object_ids.contains(&id))
+        {
+            if let Some(id) = self.selected_object_id {
+                self.load_scene_item_properties(id);
+            }
+        } else if let Some(id) = self.selected_object_ids.iter().next().copied() {
+            self.load_scene_item_properties(id);
+        } else {
+            self.selected_object_id = None;
+            self.analysis = None;
+            self.preview_mesh = None;
+        }
+    }
+
+    fn undo_scene_edit(&mut self) {
+        let Some(edit) = self.undo_stack.pop() else {
+            self.set_status("Nothing to undo.", false);
+            return;
+        };
+        edit.apply(&mut self.scene_objects, false);
+        self.redo_stack.push(edit);
+        self.refresh_editor_after_history();
+        self.set_status(
+            format!("Undo · {} object(s) in the scene", self.scene_objects.len()),
+            false,
+        );
+    }
+
+    fn redo_scene_edit(&mut self) {
+        let Some(edit) = self.redo_stack.pop() else {
+            self.set_status("Nothing to redo.", false);
+            return;
+        };
+        edit.apply(&mut self.scene_objects, true);
+        self.undo_stack.push(edit);
+        self.refresh_editor_after_history();
+        self.set_status(
+            format!("Redo · {} object(s) in the scene", self.scene_objects.len()),
+            false,
+        );
+    }
+
     fn open_project(&mut self) {
         let Some(path) = FileDialog::new()
             .add_filter("Open Jewel CAD project", &["ojcad"])
@@ -294,6 +481,7 @@ impl CadApp {
                     .into_iter()
                     .map(scene_item_from_model)
                     .collect();
+                self.clear_scene_history();
                 self.next_object_id = document.next_object_id;
                 self.clear_scene_selection();
                 self.interaction_mode = InteractionMode::Select;
@@ -338,6 +526,7 @@ impl CadApp {
             Ok(()) => {
                 self.scene_objects.clear();
                 self.next_object_id = 1;
+                self.clear_scene_history();
                 self.clear_scene_selection();
                 self.interaction_mode = InteractionMode::Select;
                 self.dragging_object_id = None;
@@ -480,12 +669,17 @@ impl CadApp {
         let result = (|| {
             if let Some(id) = self.selected_object_id {
                 let model = self.current_model()?;
-                let item = self
+                let index = self
                     .scene_objects
-                    .iter_mut()
-                    .find(|item| item.data.id == id)
+                    .iter()
+                    .position(|item| item.data.id == id)
                     .ok_or("selected object no longer exists")?;
-                item.data.model = model;
+                let before = self.scene_objects[index].data;
+                let after = SceneObjectData { id, model };
+                if before != after {
+                    self.record_scene_edit(SceneEdit::Replace { before, after });
+                    self.scene_objects[index].data = after;
+                }
             }
             let document = SceneDocument {
                 next_object_id: self.next_object_id,
@@ -524,14 +718,24 @@ impl CadApp {
                     return;
                 };
                 if let Some(id) = self.selected_object_id {
-                    if let Some(existing) = self
+                    if let Some(index) = self
                         .scene_objects
-                        .iter_mut()
-                        .find(|existing| existing.data.id == id)
+                        .iter()
+                        .position(|existing| existing.data.id == id)
                     {
-                        existing.data.model = item.data.model;
-                        existing.mesh = item.mesh.clone();
-                        existing.analysis = Some(analysis);
+                        let before = self.scene_objects[index].data;
+                        let after = SceneObjectData {
+                            id,
+                            model: item.data.model,
+                        };
+                        if before != after {
+                            self.record_scene_edit(SceneEdit::Replace { before, after });
+                            self.scene_objects[index] = SceneItem {
+                                data: after,
+                                mesh: item.mesh.clone(),
+                                analysis: Some(analysis),
+                            };
+                        }
                     }
                 }
                 self.analysis = Some(analysis);
@@ -752,6 +956,11 @@ impl CadApp {
             Ok((item, next_id)) => {
                 let placed_name = item.data.model.kind.display_name();
                 let location = item.data.model.transform.translation_mm;
+                let index = self.scene_objects.len();
+                self.record_scene_edit(SceneEdit::Add {
+                    index,
+                    object: item.data,
+                });
                 self.scene_objects.push(item);
                 self.next_object_id = next_id;
                 self.clear_scene_selection();
@@ -786,6 +995,8 @@ impl CadApp {
         else {
             return;
         };
+        let object = self.scene_objects[index].data;
+        self.record_scene_edit(SceneEdit::Delete { index, object });
         self.scene_objects.remove(index);
         self.selected_object_ids.remove(&id);
         if self.selected_object_id == Some(id) {
@@ -827,6 +1038,29 @@ impl CadApp {
 
 impl eframe::App for CadApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let history_shortcut = ui.input(|input| {
+            if !input.modifiers.command {
+                None
+            } else if input.key_pressed(egui::Key::Z) {
+                Some(input.modifiers.shift)
+            } else if input.key_pressed(egui::Key::Y) {
+                Some(true)
+            } else {
+                None
+            }
+        });
+        if self.page == AppPage::Editor
+            && !self.new_project_confirm_open
+            && !self.command_palette_open
+        {
+            if let Some(redo) = history_shortcut {
+                if redo {
+                    self.redo_scene_edit();
+                } else {
+                    self.undo_scene_edit();
+                }
+            }
+        }
         if self.page == AppPage::Editor
             && !self.new_project_confirm_open
             && !self.command_palette_open
@@ -1087,6 +1321,18 @@ impl CadApp {
                         }
                         if ui.button("New").clicked() {
                             self.request_new_project();
+                        }
+                        if ui
+                            .add_enabled(!self.undo_stack.is_empty(), egui::Button::new("Undo"))
+                            .clicked()
+                        {
+                            self.undo_scene_edit();
+                        }
+                        if ui
+                            .add_enabled(!self.redo_stack.is_empty(), egui::Button::new("Redo"))
+                            .clicked()
+                        {
+                            self.redo_scene_edit();
                         }
                     });
                 });
@@ -2648,6 +2894,9 @@ impl CadApp {
                     self.dragging_gumball_axis = None;
                     self.dragging_object_id = None;
                 }
+                if self.dragging_object_id.is_some() || self.dragging_gumball_axis.is_some() {
+                    self.start_scene_drag();
+                }
             }
         }
         if response.dragged() {
@@ -2684,6 +2933,7 @@ impl CadApp {
             }
         }
         if response.drag_stopped_by(egui::PointerButton::Primary) {
+            self.finish_scene_drag();
             self.dragging_object_id = None;
             self.dragging_gumball_axis = None;
         }
@@ -2790,7 +3040,7 @@ impl CadApp {
                     ui.label(egui::RichText::new("Command:").strong().color(ACCENT));
                     let response = ui.add(
                         egui::TextEdit::singleline(&mut self.command_line)
-                            .hint_text("Box · Move 1 0 0 · Top · Fit")
+                            .hint_text("Box · Move 1 0 0 · Undo · Redo · Top · Fit")
                             .desired_width(f32::INFINITY),
                     );
                     submitted = response.lost_focus()
@@ -2815,6 +3065,14 @@ impl CadApp {
         let verb = words.next().unwrap_or_default().to_ascii_lowercase();
         let arguments: Vec<_> = words.collect();
         match verb.as_str() {
+            "undo" if arguments.is_empty() => {
+                self.undo_scene_edit();
+                return;
+            }
+            "redo" if arguments.is_empty() => {
+                self.redo_scene_edit();
+                return;
+            }
             "select" if arguments.is_empty() => {
                 self.interaction_mode = InteractionMode::Select;
                 self.dragging_gumball_axis = None;
@@ -2867,7 +3125,9 @@ impl CadApp {
                 match parsed {
                     Ok(values) if values.iter().all(|value| value.is_finite()) => {
                         let delta = [values[0], values[1], values[2]];
+                        let moved_ids = self.selected_object_ids.clone();
                         self.move_selected_scene_objects(delta);
+                        self.record_scene_translation(&moved_ids, delta);
                         self.set_status(
                             format!(
                                 "Moved {count} object(s) by {:.3}, {:.3}, {:.3} mm.",
@@ -2946,7 +3206,7 @@ impl CadApp {
                     return;
                 }
                 self.set_status(
-                    "Unknown command. Try a tool name, Select, Move, Top, Fit, Shaded, or Save.",
+                    "Unknown command. Try a tool name, Select, Move, Undo, Redo, Top, Fit, or Save.",
                     true,
                 );
                 return;
@@ -5346,6 +5606,112 @@ mod preview_tests {
             items[2].data.model.transform.translation_mm,
             [2.0, -1.0, 3.0]
         );
+    }
+
+    #[test]
+    fn scene_move_history_undoes_and_redoes_group_translation() {
+        let mut items = (1..=3)
+            .map(|id| SceneItem {
+                data: SceneObjectData {
+                    id,
+                    model: PrimitiveModel::new(PrimitiveKind::Box, [10.0, 8.0, 6.0]).unwrap(),
+                },
+                mesh: PreviewMesh {
+                    vertices: vec![[0.0, 0.0, 0.0]],
+                    faces: Vec::new(),
+                },
+                analysis: None,
+            })
+            .collect::<Vec<_>>();
+        let edit = SceneEdit::Move {
+            deltas: vec![(1, [2.0, -1.0, 3.0]), (3, [-4.0, 0.5, 1.0])],
+        };
+
+        edit.apply(&mut items, true);
+        assert_eq!(
+            items[0].data.model.transform.translation_mm,
+            [2.0, -1.0, 3.0]
+        );
+        assert_eq!(items[0].mesh.vertices[0], [2.0, -1.0, 3.0]);
+        assert_eq!(items[1].data.model.transform.translation_mm, [0.0; 3]);
+        assert_eq!(
+            items[2].data.model.transform.translation_mm,
+            [-4.0, 0.5, 1.0]
+        );
+
+        edit.apply(&mut items, false);
+        assert_eq!(items[0].data.model.transform.translation_mm, [0.0; 3]);
+        assert_eq!(items[0].mesh.vertices[0], [0.0; 3]);
+        assert_eq!(items[2].data.model.transform.translation_mm, [0.0; 3]);
+
+        edit.apply(&mut items, true);
+        assert_eq!(
+            items[0].data.model.transform.translation_mm,
+            [2.0, -1.0, 3.0]
+        );
+        assert_eq!(
+            items[2].data.model.transform.translation_mm,
+            [-4.0, 0.5, 1.0]
+        );
+    }
+
+    #[test]
+    fn scene_add_delete_and_replace_history_restores_models_and_order() {
+        let first = SceneObjectData {
+            id: 1,
+            model: PrimitiveModel::new(PrimitiveKind::Box, [10.0, 8.0, 6.0]).unwrap(),
+        };
+        let second = SceneObjectData {
+            id: 2,
+            model: PrimitiveModel::new(PrimitiveKind::Sphere, [4.0, 0.0, 0.0]).unwrap(),
+        };
+        let third = SceneObjectData {
+            id: 3,
+            model: PrimitiveModel::new(PrimitiveKind::Cylinder, [3.0, 8.0, 0.0]).unwrap(),
+        };
+        let mut items = vec![scene_item_from_model(first), scene_item_from_model(second)];
+
+        let deleted = SceneEdit::Delete {
+            index: 1,
+            object: second,
+        };
+        deleted.apply(&mut items, true);
+        assert_eq!(
+            items.iter().map(|item| item.data.id).collect::<Vec<_>>(),
+            [1]
+        );
+        deleted.apply(&mut items, false);
+        assert_eq!(
+            items.iter().map(|item| item.data.id).collect::<Vec<_>>(),
+            [1, 2]
+        );
+
+        let added = SceneEdit::Add {
+            index: 1,
+            object: third,
+        };
+        added.apply(&mut items, true);
+        assert_eq!(
+            items.iter().map(|item| item.data.id).collect::<Vec<_>>(),
+            [1, 3, 2]
+        );
+        added.apply(&mut items, false);
+        assert_eq!(
+            items.iter().map(|item| item.data.id).collect::<Vec<_>>(),
+            [1, 2]
+        );
+
+        let replaced = SceneEdit::Replace {
+            before: first,
+            after: SceneObjectData {
+                id: 1,
+                model: PrimitiveModel::new(PrimitiveKind::Box, [20.0, 12.0, 5.0]).unwrap(),
+            },
+        };
+        replaced.apply(&mut items, true);
+        assert_eq!(items[0].data.model.values(), [20.0, 12.0, 5.0]);
+        replaced.apply(&mut items, false);
+        assert_eq!(items[0].data.model.values(), [10.0, 8.0, 6.0]);
     }
 
     #[test]
