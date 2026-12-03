@@ -1,7 +1,7 @@
 use super::{
-    export_model, load_model, save_model, ArcFeature, BooleanFeature, BooleanOperation,
+    export_model, load_scene, save_scene, ArcFeature, BooleanFeature, BooleanOperation,
     LineFeature, MeshExportFormat, OpenPolylineFeature, PatternFeature, PatternMode,
-    PolygonProfile, PrimitiveKind, PrimitiveModel, TransformParams,
+    PolygonProfile, PrimitiveKind, PrimitiveModel, SceneDocument, SceneObjectData, TransformParams,
 };
 use eframe::egui::{self, Color32, Pos2, Sense, Shape, Stroke, Vec2};
 use openjewelcad_cad_ffi::TriangleMesh;
@@ -58,8 +58,58 @@ enum ViewPreset {
     Custom,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ViewportLayout {
+    Single,
+    Four,
+}
+
+#[derive(Clone, Copy)]
+struct ViewportCameraState {
+    preset: ViewPreset,
+    yaw: f32,
+    elevation: f32,
+    zoom: f32,
+    pan: Vec2,
+}
+
+impl ViewportCameraState {
+    fn for_preset(preset: ViewPreset) -> Self {
+        let (yaw, elevation) = match preset {
+            ViewPreset::Top => (0.0, 1.55),
+            ViewPreset::Front => (0.0, 0.0),
+            ViewPreset::Right => (std::f32::consts::FRAC_PI_2, 0.0),
+            ViewPreset::Isometric | ViewPreset::Custom => (0.65, 0.42),
+        };
+        Self {
+            preset,
+            yaw,
+            elevation,
+            zoom: 1.0,
+            pan: Vec2::ZERO,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InteractionMode {
+    Select,
+    Place,
+}
+
+struct SceneItem {
+    data: SceneObjectData,
+    mesh: PreviewMesh,
+    analysis: Option<ShapeAnalysis>,
+}
+
 struct CadApp {
     page: AppPage,
+    scene_objects: Vec<SceneItem>,
+    next_object_id: u64,
+    selected_object_id: Option<u64>,
+    interaction_mode: InteractionMode,
+    dragging_object_id: Option<u64>,
     kind: PrimitiveKind,
     parameters_mm: [f64; 3],
     profile: PolygonProfile,
@@ -82,12 +132,11 @@ struct CadApp {
     project_folder: Option<PathBuf>,
     folder_projects: Vec<PathBuf>,
     folder_filter: String,
-    yaw: f32,
-    elevation: f32,
-    zoom: f32,
-    pan: Vec2,
-    view_preset: ViewPreset,
+    viewports: [ViewportCameraState; 4],
+    viewport_layout: ViewportLayout,
+    active_view: usize,
     wireframe: bool,
+    command_line: String,
     command_palette_open: bool,
     palette_focus_pending: bool,
     tool_search: String,
@@ -135,6 +184,11 @@ impl CadApp {
             .unwrap_or_default();
         Self {
             page: AppPage::ProjectManager,
+            scene_objects: Vec::new(),
+            next_object_id: 1,
+            selected_object_id: None,
+            interaction_mode: InteractionMode::Select,
+            dragging_object_id: None,
             kind: PrimitiveKind::Box,
             parameters_mm: PrimitiveKind::Box.defaults(),
             profile: PolygonProfile::default(),
@@ -157,12 +211,16 @@ impl CadApp {
             project_folder,
             folder_projects,
             folder_filter: String::new(),
-            yaw: 0.65,
-            elevation: 0.42,
-            zoom: 1.0,
-            pan: Vec2::ZERO,
-            view_preset: ViewPreset::Isometric,
+            viewports: [
+                ViewportCameraState::for_preset(ViewPreset::Top),
+                ViewportCameraState::for_preset(ViewPreset::Front),
+                ViewportCameraState::for_preset(ViewPreset::Right),
+                ViewportCameraState::for_preset(ViewPreset::Isometric),
+            ],
+            viewport_layout: ViewportLayout::Single,
+            active_view: 3,
             wireframe: false,
+            command_line: String::new(),
             command_palette_open: false,
             palette_focus_pending: false,
             tool_search: String::new(),
@@ -186,6 +244,11 @@ impl CadApp {
     }
 
     fn new_project(&mut self) {
+        self.scene_objects.clear();
+        self.next_object_id = 1;
+        self.selected_object_id = None;
+        self.interaction_mode = InteractionMode::Select;
+        self.dragging_object_id = None;
         self.kind = PrimitiveKind::Box;
         self.parameters_mm = self.kind.defaults();
         self.profile = PolygonProfile::default();
@@ -200,10 +263,24 @@ impl CadApp {
         self.preview_mesh = None;
         self.reset_view();
         self.boolean_enabled = false;
+        self.boolean_operation = BooleanOperation::Difference;
+        self.tool_kind = PrimitiveKind::Sphere;
+        self.tool_parameters_mm = self.tool_kind.defaults();
+        self.tool_transform = TransformParams {
+            translation_mm: [5.0, 5.0, 1.0],
+            ..TransformParams::IDENTITY
+        };
         self.array_enabled = false;
+        self.array_mode = PatternMode::Linear;
+        self.array_copies = 4;
+        self.array_step_mm = [8.0, 0.0, 0.0];
+        self.array_angle_step_deg = 45.0;
         self.project_path.clear();
         self.page = AppPage::Editor;
-        self.set_status("New solid. Choose a tool, then set dimensions.", false);
+        self.set_status(
+            "Blank canvas. Choose a tool, then click the viewport to place it.",
+            false,
+        );
     }
 
     fn open_project(&mut self) {
@@ -217,41 +294,30 @@ impl CadApp {
     }
 
     fn open_project_path(&mut self, path: PathBuf) {
-        match load_model(&path) {
-            Ok(model) => {
-                self.kind = model.kind;
-                self.parameters_mm = model.values();
-                self.profile = model.profile;
-                self.arc = model.arc.unwrap_or_default();
-                self.line = model.line.unwrap_or_default();
-                self.open_polyline = model.open_polyline.unwrap_or_default();
-                self.extrusion_direction = model.extrusion_direction;
-                self.revolution_angle_deg = model.revolution_angle_deg;
-                self.transform = model.transform;
-                self.material_density_g_cm3 = model.material_density_g_cm3.unwrap_or(0.0);
-                self.boolean_enabled = model.boolean.is_some();
-                if let Some(boolean) = model.boolean {
-                    self.boolean_operation = boolean.operation;
-                    self.tool_kind = boolean.tool_kind;
-                    self.tool_parameters_mm = boolean.values_mm();
-                    self.tool_transform = boolean.tool_transform;
+        match load_scene(&path) {
+            Ok(document) => {
+                self.scene_objects = document
+                    .objects
+                    .into_iter()
+                    .map(scene_item_from_model)
+                    .collect();
+                self.next_object_id = document.next_object_id;
+                self.selected_object_id = None;
+                self.interaction_mode = InteractionMode::Select;
+                self.dragging_object_id = None;
+                if let Some(id) = self.scene_objects.first().map(|item| item.data.id) {
+                    self.load_scene_item_into_editor(id);
+                } else {
+                    self.reset_editor_tool();
                 }
-                self.array_enabled = model.pattern.is_some();
-                if let Some(pattern) = model.pattern {
-                    self.array_mode = pattern.mode;
-                    self.array_copies = pattern.copies;
-                    self.array_step_mm = pattern.step_mm;
-                    self.array_angle_step_deg = pattern.angle_step_deg;
-                }
-                self.analysis = None;
-                self.preview_mesh = None;
                 self.reset_view();
                 self.project_path = path.to_string_lossy().into_owned();
                 self.page = AppPage::Editor;
                 match self.record_recent_project(path) {
-                    Ok(()) => {
-                        self.set_status("Project loaded. Regenerate to check it with OCCT.", false)
-                    }
+                    Ok(()) => self.set_status(
+                        format!("Project loaded · {} object(s)", self.scene_objects.len()),
+                        false,
+                    ),
                     Err(error) => self.set_status(
                         format!("Project loaded; recent list could not be saved: {error}"),
                         true,
@@ -273,24 +339,23 @@ impl CadApp {
         if path.extension().is_none() {
             path.set_extension("ojcad");
         }
-        let model = PrimitiveModel::new(PrimitiveKind::Box, PrimitiveKind::Box.defaults());
-        match model.and_then(|model| save_model(&path, model).map_err(Into::into)) {
+        let document = SceneDocument::new();
+        match save_scene(&path, &document) {
             Ok(()) => {
-                self.kind = PrimitiveKind::Box;
-                self.parameters_mm = self.kind.defaults();
-                self.extrusion_direction = [0.0, 0.0, 1.0];
-                self.revolution_angle_deg = 360.0;
-                self.transform = TransformParams::IDENTITY;
-                self.material_density_g_cm3 = 0.0;
-                self.analysis = None;
-                self.preview_mesh = None;
+                self.scene_objects.clear();
+                self.next_object_id = 1;
+                self.selected_object_id = None;
+                self.interaction_mode = InteractionMode::Select;
+                self.dragging_object_id = None;
+                self.reset_editor_tool();
                 self.reset_view();
-                self.boolean_enabled = false;
                 self.project_path = path.to_string_lossy().into_owned();
                 self.page = AppPage::Editor;
                 match self.record_recent_project(path) {
-                    Ok(()) => self
-                        .set_status("Project created. Your first solid is ready to edit.", false),
+                    Ok(()) => self.set_status(
+                        "Empty project created. Choose a tool, then click the viewport to place it.",
+                        false,
+                    ),
                     Err(error) => self.set_status(
                         format!("Project created; recent list could not be saved: {error}"),
                         true,
@@ -392,8 +457,18 @@ impl CadApp {
         if path.extension().is_none() {
             path.set_extension(extension);
         }
-        let result = self
-            .current_model()
+        let model = self
+            .selected_object_id
+            .and_then(|id| {
+                self.scene_objects
+                    .iter()
+                    .find(|item| item.data.id == id)
+                    .map(|item| item.data.model)
+            })
+            .or_else(|| (self.scene_objects.len() == 1).then(|| self.scene_objects[0].data.model));
+        let result = model
+            .map(Ok)
+            .unwrap_or_else(|| self.current_model())
             .and_then(|model| export_model(model, &path, format));
         match result {
             Ok(summary) => self.set_status(
@@ -408,10 +483,23 @@ impl CadApp {
     }
 
     fn write_project(&mut self, path: PathBuf) {
-        match self
-            .current_model()
-            .and_then(|model| save_model(&path, model))
-        {
+        let result = (|| {
+            if let Some(id) = self.selected_object_id {
+                let model = self.current_model()?;
+                let item = self
+                    .scene_objects
+                    .iter_mut()
+                    .find(|item| item.data.id == id)
+                    .ok_or("selected object no longer exists")?;
+                item.data.model = model;
+            }
+            let document = SceneDocument {
+                next_object_id: self.next_object_id,
+                objects: self.scene_objects.iter().map(|item| item.data).collect(),
+            };
+            save_scene(&path, &document)
+        })();
+        match result {
             Ok(()) => {
                 self.project_path = path.to_string_lossy().into_owned();
                 match self.record_recent_project(path.clone()) {
@@ -429,48 +517,29 @@ impl CadApp {
     }
 
     fn regenerate(&mut self) {
-        let result: Result<(ShapeAnalysis, Option<PreviewMesh>), Box<dyn Error>> = (|| {
-            let model = self.current_model()?;
-            let kernel = openjewelcad_cad_ffi::Kernel::from_environment()?;
-            let shape = model.create_shape(&kernel)?;
-            let valid = shape.is_valid()?;
-            let bounds_mm = shape.bounds_mm()?;
-            let (length_mm, volume_mm3, surface_area_mm2, center_of_mass_mm) =
-                if model.kind.is_curve() {
-                    (shape.length_mm()?, 0.0, 0.0, [0.0; 3])
-                } else {
-                    let properties = shape.mass_properties()?;
-                    (
-                        0.0,
-                        if model.kind.is_surface() {
-                            0.0
-                        } else {
-                            properties[0]
-                        },
-                        properties[1],
-                        [properties[2], properties[3], properties[4]],
-                    )
-                };
-            let analysis = ShapeAnalysis {
-                length_mm,
-                volume_mm3,
-                surface_area_mm2,
-                center_of_mass_mm,
-                valid,
-                bounds_mm,
-            };
-            let mesh = if model.kind.is_curve() {
-                None
-            } else {
-                Some(PreviewMesh::from_occt(shape.tessellate(0.05, 0.35)?)?)
-            };
-            Ok((analysis, mesh))
-        })();
+        let result = self
+            .current_model()
+            .and_then(|model| build_scene_item(SceneObjectData { id: 0, model }));
 
         match result {
-            Ok((analysis, mesh)) => {
+            Ok(item) => {
+                let Some(analysis) = item.analysis else {
+                    self.set_status("OCCT did not provide regenerated geometry.", true);
+                    return;
+                };
+                if let Some(id) = self.selected_object_id {
+                    if let Some(existing) = self
+                        .scene_objects
+                        .iter_mut()
+                        .find(|existing| existing.data.id == id)
+                    {
+                        existing.data.model = item.data.model;
+                        existing.mesh = item.mesh.clone();
+                        existing.analysis = Some(analysis);
+                    }
+                }
                 self.analysis = Some(analysis);
-                self.preview_mesh = mesh;
+                self.preview_mesh = Some(item.mesh);
                 let dimensions = analysis.bounds_mm;
                 let feature_summary = match self.kind {
                     PrimitiveKind::LineCurve => {
@@ -541,17 +610,183 @@ impl CadApp {
         Ok(model)
     }
 
-    fn current_array(&self) -> Option<PatternFeature> {
-        if !self.array_enabled {
-            return None;
+    fn reset_editor_tool(&mut self) {
+        self.kind = PrimitiveKind::Box;
+        self.parameters_mm = self.kind.defaults();
+        self.profile = PolygonProfile::default();
+        self.arc = ArcFeature::default();
+        self.line = LineFeature::default();
+        self.open_polyline = OpenPolylineFeature::default();
+        self.extrusion_direction = [0.0, 0.0, 1.0];
+        self.revolution_angle_deg = 360.0;
+        self.transform = TransformParams::IDENTITY;
+        self.material_density_g_cm3 = 0.0;
+        self.boolean_enabled = false;
+        self.boolean_operation = BooleanOperation::Difference;
+        self.tool_kind = PrimitiveKind::Sphere;
+        self.tool_parameters_mm = self.tool_kind.defaults();
+        self.tool_transform = TransformParams {
+            translation_mm: [5.0, 5.0, 1.0],
+            ..TransformParams::IDENTITY
+        };
+        self.array_enabled = false;
+        self.array_mode = PatternMode::Linear;
+        self.array_copies = 4;
+        self.array_step_mm = [8.0, 0.0, 0.0];
+        self.array_angle_step_deg = 45.0;
+        self.analysis = None;
+        self.preview_mesh = None;
+    }
+
+    fn load_scene_item_into_editor(&mut self, id: u64) {
+        let Some((data, mesh, analysis)) = self
+            .scene_objects
+            .iter()
+            .find(|item| item.data.id == id)
+            .map(|item| (item.data, item.mesh.clone(), item.analysis))
+        else {
+            return;
+        };
+        let model = data.model;
+        self.selected_object_id = Some(id);
+        self.interaction_mode = InteractionMode::Select;
+        self.dragging_object_id = None;
+        self.kind = model.kind;
+        self.parameters_mm = model.values();
+        self.profile = model.profile;
+        self.arc = model.arc.unwrap_or_default();
+        self.line = model.line.unwrap_or_default();
+        self.open_polyline = model.open_polyline.unwrap_or_default();
+        self.extrusion_direction = model.extrusion_direction;
+        self.revolution_angle_deg = model.revolution_angle_deg;
+        self.transform = model.transform;
+        self.material_density_g_cm3 = model.material_density_g_cm3.unwrap_or(0.0);
+        self.boolean_enabled = model.boolean.is_some();
+        if let Some(boolean) = model.boolean {
+            self.boolean_operation = boolean.operation;
+            self.tool_kind = boolean.tool_kind;
+            self.tool_parameters_mm = boolean.values_mm();
+            self.tool_transform = boolean.tool_transform;
         }
-        match self.array_mode {
-            PatternMode::Linear => PatternFeature::linear(self.array_copies, self.array_step_mm),
-            PatternMode::PolarZ => {
-                PatternFeature::polar_z(self.array_copies, self.array_angle_step_deg)
+        self.array_enabled = model.pattern.is_some();
+        if let Some(pattern) = model.pattern {
+            self.array_mode = pattern.mode;
+            self.array_copies = pattern.copies;
+            self.array_step_mm = pattern.step_mm;
+            self.array_angle_step_deg = pattern.angle_step_deg;
+        }
+        self.analysis = analysis;
+        self.preview_mesh = Some(mesh);
+        self.set_status(
+            format!("Selected {} {id}", model.kind.display_name()),
+            false,
+        );
+    }
+
+    fn place_current_tool_at(&mut self, position_mm: [f64; 3]) {
+        if self.scene_objects.len() >= super::MAX_SCENE_OBJECTS {
+            self.set_status(
+                format!(
+                    "A project can contain at most {} objects",
+                    super::MAX_SCENE_OBJECTS
+                ),
+                true,
+            );
+            return;
+        }
+        let result = (|| {
+            let mut model = self.current_model()?;
+            let mut transform = model.transform;
+            for (axis, value) in position_mm.into_iter().enumerate() {
+                transform.translation_mm[axis] += value;
+            }
+            model = model.with_transform(transform)?;
+            let mut allocator = SceneDocument {
+                next_object_id: self.next_object_id,
+                objects: Vec::new(),
+            };
+            let id = allocator.add_model(model)?;
+            let next_id = allocator.next_object_id;
+            let item = scene_item_from_model(SceneObjectData { id, model });
+            Ok::<_, Box<dyn Error>>((item, next_id))
+        })();
+
+        match result {
+            Ok((item, next_id)) => {
+                let placed_name = item.data.model.kind.display_name();
+                let location = item.data.model.transform.translation_mm;
+                self.scene_objects.push(item);
+                self.next_object_id = next_id;
+                self.selected_object_id = None;
+                self.analysis = None;
+                self.preview_mesh = None;
+                self.interaction_mode = InteractionMode::Place;
+                let kernel_ready = self
+                    .scene_objects
+                    .last()
+                    .is_some_and(|item| item.analysis.is_some());
+                self.set_status(
+                    if kernel_ready {
+                        format!(
+                            "Placed {placed_name} at {:.2}, {:.2}, {:.2} mm · click to place another · Esc to select",
+                            location[0], location[1], location[2]
+                        )
+                    } else {
+                        format!("Placed {placed_name} · preview only because OCCT regeneration is unavailable")
+                    },
+                    !kernel_ready,
+                );
+            }
+            Err(error) => self.set_status(format!("Could not place object: {error}"), true),
+        }
+    }
+
+    fn delete_scene_object(&mut self, id: u64) {
+        let Some(index) = self
+            .scene_objects
+            .iter()
+            .position(|item| item.data.id == id)
+        else {
+            return;
+        };
+        self.scene_objects.remove(index);
+        if self.selected_object_id == Some(id) {
+            self.selected_object_id = None;
+            self.reset_editor_tool();
+        }
+        self.set_status(format!("Deleted object {id}"), false);
+    }
+
+    fn move_scene_object(&mut self, id: u64, delta_mm: [f64; 3]) {
+        if delta_mm.iter().all(|delta| delta.abs() <= f64::EPSILON) {
+            return;
+        }
+        let Some(item) = self
+            .scene_objects
+            .iter_mut()
+            .find(|item| item.data.id == id)
+        else {
+            return;
+        };
+        for axis in 0..3 {
+            item.data.model.transform.translation_mm[axis] += delta_mm[axis];
+        }
+        for point in &mut item.mesh.vertices {
+            for axis in 0..3 {
+                point[axis] += delta_mm[axis] as f32;
             }
         }
-        .ok()
+        if let Some(analysis) = &mut item.analysis {
+            for axis in 0..3 {
+                analysis.bounds_mm[axis] += delta_mm[axis];
+                analysis.bounds_mm[axis + 3] += delta_mm[axis];
+                analysis.center_of_mass_mm[axis] += delta_mm[axis];
+            }
+        }
+        if self.selected_object_id == Some(id) {
+            self.transform = item.data.model.transform;
+            self.analysis = item.analysis;
+        }
     }
 
     fn set_status(&mut self, message: impl Into<String>, is_error: bool) {
@@ -560,11 +795,13 @@ impl CadApp {
     }
 
     fn reset_view(&mut self) {
-        self.yaw = 0.65;
-        self.elevation = 0.42;
-        self.zoom = 1.0;
-        self.pan = Vec2::ZERO;
-        self.view_preset = ViewPreset::Isometric;
+        self.viewports = [
+            ViewportCameraState::for_preset(ViewPreset::Top),
+            ViewportCameraState::for_preset(ViewPreset::Front),
+            ViewportCameraState::for_preset(ViewPreset::Right),
+            ViewportCameraState::for_preset(ViewPreset::Isometric),
+        ];
+        self.active_view = 3;
     }
 }
 
@@ -827,7 +1064,7 @@ impl CadApp {
                 });
             });
 
-        let body_height = (ui.available_height() - 40.0).max(280.0);
+        let body_height = (ui.available_height() - 76.0).max(260.0);
         let full_width = ui.available_width();
         let toolbox_width = 172.0;
         let properties_width = 330.0;
@@ -852,6 +1089,7 @@ impl CadApp {
                 |ui| self.show_properties(ui, properties_width, body_height),
             );
         });
+        self.show_command_line(ui);
         self.show_status_bar(ui);
     }
 
@@ -873,7 +1111,6 @@ impl CadApp {
                         .color(Color32::GRAY),
                 );
                 ui.add_space(8.0);
-                let previous_kind = self.kind;
                 let mut selected_kind = None;
                 egui::CollapsingHeader::new("1 · Curves")
                     .default_open(self.kind.is_curve())
@@ -1006,22 +1243,26 @@ impl CadApp {
                             }
                         });
                     });
-                if let Some(kind) = selected_kind.filter(|kind| *kind != previous_kind) {
+                if let Some(kind) = selected_kind {
                     self.select_tool_kind(kind);
                 }
                 ui.add_space(12.0);
                 ui.separator();
                 ui.label(egui::RichText::new("View").strong());
-                ui.label("Drag in the viewport to orbit.");
-                ui.add(egui::Slider::new(&mut self.zoom, 0.4..=1.6).text("Zoom"));
+                ui.label("Drag in the perspective view to orbit.");
+                ui.add(
+                    egui::Slider::new(&mut self.viewports[self.active_view].zoom, 0.4..=1.6)
+                        .text("Zoom"),
+                );
                 if ui.button("Fit model").clicked() {
-                    self.zoom = 1.0;
-                    self.pan = Vec2::ZERO;
+                    self.fit_viewports();
                 }
             });
     }
 
     fn show_properties(&mut self, ui: &mut egui::Ui, panel_width: f32, panel_height: f32) {
+        let mut requested_selection = None;
+        let mut requested_delete = None;
         egui::Frame::new()
             .fill(CARD)
             .stroke(Stroke::new(1.0, EDGE))
@@ -1037,6 +1278,29 @@ impl CadApp {
                     .auto_shrink([false, false])
                     .max_height((panel_height - 24.0).max(120.0))
                     .show(ui, |ui| {
+                ui.heading(format!("Objects · {}", self.scene_objects.len()));
+                if self.scene_objects.is_empty() {
+                    ui.label(egui::RichText::new("No objects yet · choose a tool and click Place").small().color(Color32::GRAY));
+                } else {
+                    for item in &self.scene_objects {
+                        let id = item.data.id;
+                        ui.horizontal(|ui| {
+                            if ui
+                                .selectable_label(
+                                    self.selected_object_id == Some(id),
+                                    format!("{} {id}", item.data.model.kind.display_name()),
+                                )
+                                .clicked()
+                            {
+                                requested_selection = Some(id);
+                            }
+                            if ui.small_button("×").on_hover_text("Delete this object").clicked() {
+                                requested_delete = Some(id);
+                            }
+                        });
+                    }
+                }
+                ui.separator();
                 ui.heading("Properties");
                 ui.label(egui::RichText::new(self.kind.display_name()).color(ACCENT));
                 if !self.kind.parameter_names().is_empty() {
@@ -1925,12 +2189,22 @@ impl CadApp {
                     self.save_project_as();
                 }
                     });
+                if let Some(id) = requested_delete {
+                    self.delete_scene_object(id);
+                } else if let Some(id) = requested_selection {
+                    self.load_scene_item_into_editor(id);
+                }
             });
     }
 
     fn select_tool_kind(&mut self, kind: PrimitiveKind) {
         let previous_kind = self.kind;
         if previous_kind == kind {
+            if self.selected_object_id.is_some() {
+                self.transform.translation_mm = [0.0; 3];
+            }
+            self.interaction_mode = InteractionMode::Place;
+            self.selected_object_id = None;
             return;
         }
         let circle_radius = self.parameters_mm[0];
@@ -1945,6 +2219,9 @@ impl CadApp {
         };
         self.kind = kind;
         self.parameters_mm = kind.defaults();
+        self.transform = TransformParams::IDENTITY;
+        self.selected_object_id = None;
+        self.interaction_mode = InteractionMode::Place;
         self.revolution_angle_deg =
             if uses_surface_revolution(previous_kind) && uses_surface_revolution(kind) {
                 previous_revolution_angle_deg
@@ -2102,11 +2379,47 @@ impl CadApp {
         ui.horizontal(|ui| {
             ui.heading("Viewport");
             ui.label(
-                egui::RichText::new(if self.wireframe { "Edges" } else { "Shaded" })
-                    .small()
-                    .color(Color32::GRAY),
+                egui::RichText::new(match self.interaction_mode {
+                    InteractionMode::Select => "Select · drag object to move",
+                    InteractionMode::Place => "Place · click canvas to add another",
+                })
+                .small()
+                .color(Color32::GRAY),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .selectable_label(self.viewport_layout == ViewportLayout::Four, "4 views")
+                    .clicked()
+                {
+                    self.viewport_layout = ViewportLayout::Four;
+                }
+                if ui
+                    .selectable_label(self.viewport_layout == ViewportLayout::Single, "Single")
+                    .clicked()
+                {
+                    self.viewport_layout = ViewportLayout::Single;
+                }
+                if ui
+                    .selectable_label(self.interaction_mode == InteractionMode::Place, "Place")
+                    .clicked()
+                {
+                    if self.selected_object_id.is_some() {
+                        self.transform.translation_mm = [0.0; 3];
+                    }
+                    self.interaction_mode = InteractionMode::Place;
+                    self.selected_object_id = None;
+                    self.analysis = None;
+                    self.preview_mesh = None;
+                }
+                if ui
+                    .selectable_label(self.interaction_mode == InteractionMode::Select, "Select")
+                    .clicked()
+                {
+                    self.interaction_mode = InteractionMode::Select;
+                    self.selected_object_id = None;
+                    self.analysis = None;
+                    self.preview_mesh = None;
+                }
                 if ui.selectable_label(self.wireframe, "Edges").clicked() {
                     self.wireframe = true;
                 }
@@ -2121,12 +2434,10 @@ impl CadApp {
                     (ViewPreset::Isometric, "Iso", 0.65, 0.42),
                 ] {
                     if ui
-                        .selectable_label(self.view_preset == preset, label)
+                        .selectable_label(self.viewports[self.active_view].preset == preset, label)
                         .clicked()
                     {
-                        self.view_preset = preset;
-                        self.yaw = yaw;
-                        self.elevation = elevation;
+                        self.set_view(preset, yaw, elevation);
                     }
                 }
                 if ui
@@ -2134,51 +2445,181 @@ impl CadApp {
                     .on_hover_text("Fit the whole model in the viewport")
                     .clicked()
                 {
-                    self.zoom = 1.0;
-                    self.pan = Vec2::ZERO;
+                    self.fit_viewports();
                 }
             });
         });
         ui.add_space(6.0);
+        if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+            self.interaction_mode = InteractionMode::Select;
+            self.selected_object_id = None;
+            self.dragging_object_id = None;
+            self.set_status(
+                "Select mode · choose an object or drag empty space to navigate.",
+                false,
+            );
+        }
+        self.show_viewport_layout(ui);
+    }
+
+    fn show_viewport_layout(&mut self, ui: &mut egui::Ui) {
+        match self.viewport_layout {
+            ViewportLayout::Single => self.show_viewport_canvas(ui, self.active_view),
+            ViewportLayout::Four => {
+                let size = ui.available_size();
+                let gap = 6.0;
+                let cell_size = Vec2::new(
+                    ((size.x - gap) * 0.5).max(80.0),
+                    ((size.y - gap) * 0.5).max(80.0),
+                );
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        self.show_viewport_panel(ui, 0, cell_size);
+                        ui.add_space(gap);
+                        self.show_viewport_panel(ui, 1, cell_size);
+                    });
+                    ui.add_space(gap);
+                    ui.horizontal(|ui| {
+                        self.show_viewport_panel(ui, 2, cell_size);
+                        ui.add_space(gap);
+                        self.show_viewport_panel(ui, 3, cell_size);
+                    });
+                });
+            }
+        }
+    }
+
+    fn show_viewport_panel(&mut self, ui: &mut egui::Ui, index: usize, size: Vec2) {
+        ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Min), |ui| {
+            egui::Frame::new()
+                .fill(CARD)
+                .stroke(Stroke::new(
+                    if self.active_view == index { 1.5 } else { 1.0 },
+                    if self.active_view == index {
+                        ACCENT
+                    } else {
+                        EDGE
+                    },
+                ))
+                .inner_margin(8)
+                .show(ui, |ui| {
+                    ui.set_min_size((size - Vec2::splat(16.0)).max(Vec2::splat(40.0)));
+                    ui.horizontal(|ui| {
+                        let title = view_name(self.viewports[index].preset);
+                        ui.label(egui::RichText::new(title).strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new(if self.active_view == index {
+                                    "Active"
+                                } else {
+                                    ""
+                                })
+                                .small()
+                                .color(ACCENT),
+                            );
+                        });
+                    });
+                    ui.add_space(4.0);
+                    self.show_viewport_canvas(ui, index);
+                });
+        });
+    }
+
+    fn show_viewport_canvas(&mut self, ui: &mut egui::Ui, index: usize) {
         let size = ui.available_size();
-        let (rect, response) = ui.allocate_exact_size(size, Sense::drag());
+        let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
+        let camera_state = self.viewports[index];
+        let camera = scene_camera(rect, &self.scene_objects, camera_state);
+
+        if response.drag_started_by(egui::PointerButton::Primary)
+            && self.interaction_mode == InteractionMode::Select
+        {
+            self.active_view = index;
+            if let Some(pointer) = response.interact_pointer_pos() {
+                if let Some(id) = pick_scene_object(&self.scene_objects, pointer, camera) {
+                    self.load_scene_item_into_editor(id);
+                    self.dragging_object_id = Some(id);
+                } else {
+                    self.dragging_object_id = None;
+                }
+            }
+        }
         if response.dragged() {
             let motion = response.drag_motion();
             if response.dragged_by(egui::PointerButton::Middle) {
-                self.pan += motion;
-                self.pan.x = self.pan.x.clamp(-rect.width() * 0.4, rect.width() * 0.4);
-                self.pan.y = self.pan.y.clamp(-rect.height() * 0.4, rect.height() * 0.4);
+                let state = &mut self.viewports[index];
+                state.pan += motion;
+                state.pan.x = state.pan.x.clamp(-rect.width() * 0.4, rect.width() * 0.4);
+                state.pan.y = state.pan.y.clamp(-rect.height() * 0.4, rect.height() * 0.4);
+            } else if response.dragged_by(egui::PointerButton::Primary)
+                && self.interaction_mode == InteractionMode::Select
+                && self.dragging_object_id.is_some()
+            {
+                if let Some(delta) = camera.drag_delta(motion) {
+                    self.move_scene_object(self.dragging_object_id.unwrap(), delta);
+                }
             } else {
-                self.yaw += motion.x * 0.012;
-                self.elevation = (self.elevation + motion.y * 0.010).clamp(-1.55, 1.55);
-                self.view_preset = ViewPreset::Custom;
+                let state = &mut self.viewports[index];
+                state.yaw += motion.x * 0.012;
+                state.elevation = (state.elevation + motion.y * 0.010).clamp(-1.55, 1.55);
+                state.preset = ViewPreset::Custom;
+                self.active_view = index;
+            }
+        }
+        if response.drag_stopped_by(egui::PointerButton::Primary) {
+            self.dragging_object_id = None;
+        }
+        if response.clicked() {
+            self.active_view = index;
+            if let Some(pointer) = response.interact_pointer_pos() {
+                match self.interaction_mode {
+                    InteractionMode::Place => {
+                        if let Some(position_mm) = camera.placement_point(pointer) {
+                            self.place_current_tool_at(position_mm);
+                        } else {
+                            self.set_status(
+                                "Could not map this click onto the active construction plane.",
+                                true,
+                            );
+                        }
+                    }
+                    InteractionMode::Select => {
+                        if let Some(id) = pick_scene_object(&self.scene_objects, pointer, camera) {
+                            self.load_scene_item_into_editor(id);
+                        } else {
+                            self.selected_object_id = None;
+                            self.analysis = None;
+                            self.preview_mesh = None;
+                        }
+                    }
+                }
             }
         }
         if response.hovered() {
             let scroll = ui.input(|input| input.smooth_scroll_delta.y);
             if scroll.abs() > f32::EPSILON {
-                self.zoom = (self.zoom * (scroll * 0.0015).exp()).clamp(0.4, 1.6);
+                self.viewports[index].zoom =
+                    (self.viewports[index].zoom * (scroll * 0.0015).exp()).clamp(0.4, 1.6);
             }
         }
-        draw_primitive_preview(
+        let hover_position =
+            if response.hovered() && self.interaction_mode == InteractionMode::Place {
+                response
+                    .interact_pointer_pos()
+                    .and_then(|pointer| camera.placement_point(pointer))
+            } else {
+                None
+            };
+        draw_scene_preview(
             &ui.painter().with_clip_rect(rect),
             rect,
+            &self.scene_objects,
+            camera,
+            self.selected_object_id,
+            self.interaction_mode,
             self.kind,
-            self.parameters_mm,
-            self.profile,
-            self.arc,
-            self.line,
-            self.open_polyline,
-            self.extrusion_direction,
-            self.revolution_angle_deg,
-            self.transform,
-            self.yaw,
-            self.elevation,
-            self.zoom,
-            self.pan,
+            hover_position,
             self.wireframe,
-            self.preview_mesh.as_ref(),
-            self.current_array(),
         );
     }
 
@@ -2205,6 +2646,249 @@ impl CadApp {
                 });
             });
     }
+
+    fn show_command_line(&mut self, ui: &mut egui::Ui) {
+        let mut submitted = false;
+        egui::Frame::new()
+            .fill(CARD)
+            .stroke(Stroke::new(1.0, EDGE))
+            .inner_margin(egui::Margin::symmetric(10, 5))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Command:").strong().color(ACCENT));
+                    let response = ui.add(
+                        egui::TextEdit::singleline(&mut self.command_line)
+                            .hint_text("Box · Move 1 0 0 · Top · Fit")
+                            .desired_width(f32::INFINITY),
+                    );
+                    submitted = response.lost_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    if submitted {
+                        response.request_focus();
+                    }
+                });
+            });
+        if submitted {
+            let command = std::mem::take(&mut self.command_line);
+            self.run_editor_command(&command);
+        }
+    }
+
+    fn run_editor_command(&mut self, input: &str) {
+        let command = input.trim();
+        if command.is_empty() {
+            return;
+        }
+        let mut words = command.split_whitespace();
+        let verb = words.next().unwrap_or_default().to_ascii_lowercase();
+        let arguments: Vec<_> = words.collect();
+        match verb.as_str() {
+            "select" if arguments.is_empty() => {
+                self.interaction_mode = InteractionMode::Select;
+                self.set_status(
+                    "Select mode · click an object or type Select <object id>.",
+                    false,
+                );
+                return;
+            }
+            "select" if arguments.len() == 1 => {
+                match arguments[0].parse::<u64>() {
+                    Ok(id) if self.scene_objects.iter().any(|item| item.data.id == id) => {
+                        self.load_scene_item_into_editor(id);
+                    }
+                    Ok(id) => self.set_status(format!("Object {id} does not exist."), true),
+                    Err(_) => self.set_status("Use Select followed by an object number.", true),
+                }
+                return;
+            }
+            "select" => {
+                self.set_status("Use Select or Select <object id>.", true);
+                return;
+            }
+            "place" if arguments.is_empty() => {
+                if self.selected_object_id.is_some() {
+                    self.transform.translation_mm = [0.0; 3];
+                }
+                self.interaction_mode = InteractionMode::Place;
+                self.selected_object_id = None;
+                self.analysis = None;
+                self.preview_mesh = None;
+                self.set_status(
+                    format!(
+                        "Place {} · click the viewport to add an object.",
+                        self.kind.display_name()
+                    ),
+                    false,
+                );
+                return;
+            }
+            "move" if arguments.len() == 3 => {
+                let Some(id) = self.selected_object_id else {
+                    self.set_status("Select an object before using Move dx dy dz.", true);
+                    return;
+                };
+                let parsed: Result<Vec<f64>, _> =
+                    arguments.iter().map(|value| value.parse()).collect();
+                match parsed {
+                    Ok(values) if values.iter().all(|value| value.is_finite()) => {
+                        let delta = [values[0], values[1], values[2]];
+                        self.move_scene_object(id, delta);
+                        self.set_status(
+                            format!(
+                                "Moved object {id} by {:.3}, {:.3}, {:.3} mm.",
+                                delta[0], delta[1], delta[2]
+                            ),
+                            false,
+                        );
+                    }
+                    _ => self.set_status("Move needs three finite distances in millimetres.", true),
+                }
+                return;
+            }
+            "move" => {
+                self.set_status("Use Move dx dy dz after selecting an object.", true);
+                return;
+            }
+            "fit" | "zoomextents" | "zoom-extents" => {
+                self.fit_viewports();
+                self.set_status("Zoom extents · the whole scene is fitted in view.", false);
+                return;
+            }
+            "top" => self.set_view(ViewPreset::Top, 0.0, 1.55),
+            "front" => self.set_view(ViewPreset::Front, 0.0, 0.0),
+            "right" => self.set_view(ViewPreset::Right, std::f32::consts::FRAC_PI_2, 0.0),
+            "iso" | "isometric" | "perspective" => self.set_view(ViewPreset::Isometric, 0.65, 0.42),
+            "shaded" | "shade" => self.wireframe = false,
+            "wireframe" | "edges" => self.wireframe = true,
+            "save" if arguments.is_empty() => {
+                self.save_project();
+                return;
+            }
+            _ => {
+                if let Some((kind, parameter_text)) = tool_command(command) {
+                    let parameter_words: Vec<_> = parameter_text.split_whitespace().collect();
+                    if !parameter_words.is_empty()
+                        && parameter_words.len() != kind.parameter_names().len()
+                    {
+                        self.set_status(
+                            format!(
+                                "{} expects {} dimension value(s) in millimetres.",
+                                kind.display_name(),
+                                kind.parameter_names().len()
+                            ),
+                            true,
+                        );
+                        return;
+                    }
+                    let parsed: Result<Vec<f64>, _> =
+                        parameter_words.iter().map(|value| value.parse()).collect();
+                    match parsed {
+                        Ok(values)
+                            if values.iter().all(|value| value.is_finite() && *value > 0.0) =>
+                        {
+                            self.select_tool_kind(kind);
+                            for (target, value) in self.parameters_mm.iter_mut().zip(values) {
+                                *target = value;
+                            }
+                            self.interaction_mode = InteractionMode::Place;
+                            self.set_status(
+                                format!(
+                                    "Place {} · click the viewport to add it to the scene.",
+                                    kind.display_name()
+                                ),
+                                false,
+                            );
+                        }
+                        Ok(_) => self.set_status(
+                            "Dimensions must be positive finite millimetre values.",
+                            true,
+                        ),
+                        Err(_) => self.set_status(
+                            "Could not read those dimensions. Enter numbers in millimetres.",
+                            true,
+                        ),
+                    }
+                    return;
+                }
+                self.set_status(
+                    "Unknown command. Try a tool name, Select, Move, Top, Fit, Shaded, or Save.",
+                    true,
+                );
+                return;
+            }
+        }
+        if matches!(
+            verb.as_str(),
+            "top" | "front" | "right" | "iso" | "isometric" | "perspective"
+        ) {
+            self.set_status(format!("{} view", self.view_preset_label()), false);
+        } else {
+            self.set_status(
+                if self.wireframe {
+                    "Wireframe display"
+                } else {
+                    "Shaded display"
+                },
+                false,
+            );
+        }
+    }
+
+    fn set_view(&mut self, preset: ViewPreset, yaw: f32, elevation: f32) {
+        let index = if self.viewport_layout == ViewportLayout::Four {
+            match preset {
+                ViewPreset::Top => 0,
+                ViewPreset::Front => 1,
+                ViewPreset::Right => 2,
+                ViewPreset::Isometric => 3,
+                ViewPreset::Custom => self.active_view,
+            }
+        } else {
+            self.active_view
+        };
+        self.active_view = index;
+        let state = &mut self.viewports[index];
+        state.preset = preset;
+        state.yaw = yaw;
+        state.elevation = elevation;
+    }
+
+    fn view_preset_label(&self) -> &'static str {
+        view_name(self.viewports[self.active_view].preset)
+    }
+
+    fn fit_viewports(&mut self) {
+        for state in &mut self.viewports {
+            state.zoom = 1.0;
+            state.pan = Vec2::ZERO;
+        }
+    }
+}
+
+fn view_name(preset: ViewPreset) -> &'static str {
+    match preset {
+        ViewPreset::Isometric => "Perspective",
+        ViewPreset::Top => "Top",
+        ViewPreset::Front => "Front",
+        ViewPreset::Right => "Right",
+        ViewPreset::Custom => "Perspective · Custom",
+    }
+}
+
+fn tool_command(input: &str) -> Option<(PrimitiveKind, &str)> {
+    let lowered = input.to_ascii_lowercase();
+    for (_, kind) in available_tools() {
+        for name in [kind.name(), kind.display_name()] {
+            let name_lower = name.to_ascii_lowercase();
+            let Some(tail) = lowered.strip_prefix(&name_lower) else {
+                continue;
+            };
+            if tail.is_empty() || tail.starts_with(char::is_whitespace) {
+                return Some((*kind, input[name.len()..].trim()));
+            }
+        }
+    }
+    None
 }
 
 fn load_recent_projects() -> Vec<PathBuf> {
@@ -2374,6 +3058,103 @@ struct ProjectedPoint {
     depth: f32,
 }
 
+#[derive(Clone, Copy)]
+struct SceneCamera {
+    right: [f32; 3],
+    up: [f32; 3],
+    camera: [f32; 3],
+    center_world: [f32; 2],
+    center_screen: Pos2,
+    scale: f32,
+    yaw: f32,
+    elevation: f32,
+    preset: ViewPreset,
+}
+
+impl SceneCamera {
+    fn project(self, point: [f32; 3]) -> ProjectedPoint {
+        ProjectedPoint {
+            position: Pos2::new(
+                self.center_screen.x + (dot(point, self.right) - self.center_world[0]) * self.scale,
+                self.center_screen.y - (dot(point, self.up) - self.center_world[1]) * self.scale,
+            ),
+            depth: dot(point, self.camera),
+        }
+    }
+
+    fn workplane_point(self, pointer: Pos2) -> Option<[f64; 3]> {
+        let sin_elevation = self.elevation.sin();
+        if sin_elevation.abs() < 0.15 || self.scale <= f32::EPSILON {
+            return None;
+        }
+        let horizontal = (pointer.x - self.center_screen.x) / self.scale + self.center_world[0];
+        let vertical = -(pointer.y - self.center_screen.y) / self.scale + self.center_world[1];
+        let depth = vertical / sin_elevation;
+        let (sin_yaw, cos_yaw) = self.yaw.sin_cos();
+        Some([
+            (cos_yaw * horizontal - sin_yaw * depth) as f64,
+            (sin_yaw * horizontal + cos_yaw * depth) as f64,
+            0.0,
+        ])
+    }
+
+    fn view_plane_point(self, pointer: Pos2) -> Option<[f64; 3]> {
+        if self.scale <= f32::EPSILON {
+            return None;
+        }
+        let horizontal = (pointer.x - self.center_screen.x) / self.scale + self.center_world[0];
+        let vertical = -(pointer.y - self.center_screen.y) / self.scale + self.center_world[1];
+        Some(std::array::from_fn(|axis| {
+            f64::from(self.right[axis] * horizontal + self.up[axis] * vertical)
+        }))
+    }
+
+    fn placement_point(self, pointer: Pos2) -> Option<[f64; 3]> {
+        match self.preset {
+            ViewPreset::Front | ViewPreset::Right | ViewPreset::Custom => {
+                self.view_plane_point(pointer)
+            }
+            ViewPreset::Top | ViewPreset::Isometric => self.workplane_point(pointer),
+        }
+    }
+
+    fn workplane_delta(self, screen_delta: Vec2) -> Option<[f64; 3]> {
+        let sin_elevation = self.elevation.sin();
+        if sin_elevation.abs() < 0.15 || self.scale <= f32::EPSILON {
+            return None;
+        }
+        let horizontal = screen_delta.x / self.scale;
+        let vertical = -screen_delta.y / self.scale;
+        let depth = vertical / sin_elevation;
+        let (sin_yaw, cos_yaw) = self.yaw.sin_cos();
+        Some([
+            (cos_yaw * horizontal - sin_yaw * depth) as f64,
+            (sin_yaw * horizontal + cos_yaw * depth) as f64,
+            0.0,
+        ])
+    }
+
+    fn view_plane_delta(self, screen_delta: Vec2) -> Option<[f64; 3]> {
+        if self.scale <= f32::EPSILON {
+            return None;
+        }
+        let horizontal = screen_delta.x / self.scale;
+        let vertical = -screen_delta.y / self.scale;
+        Some(std::array::from_fn(|axis| {
+            f64::from(self.right[axis] * horizontal + self.up[axis] * vertical)
+        }))
+    }
+
+    fn drag_delta(self, screen_delta: Vec2) -> Option<[f64; 3]> {
+        match self.preset {
+            ViewPreset::Front | ViewPreset::Right | ViewPreset::Custom => {
+                self.view_plane_delta(screen_delta)
+            }
+            ViewPreset::Top | ViewPreset::Isometric => self.workplane_delta(screen_delta),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct PreviewFace {
     indices: Vec<usize>,
@@ -2391,23 +3172,18 @@ impl PreviewMesh {
         if mesh.vertices_mm.is_empty() || mesh.triangles.is_empty() {
             return Err("OCCT returned an empty preview mesh".into());
         }
-        let mut min = [f64::INFINITY; 3];
-        let mut max = [f64::NEG_INFINITY; 3];
-        for vertex in &mesh.vertices_mm {
-            for axis in 0..3 {
-                min[axis] = min[axis].min(vertex[axis]);
-                max[axis] = max[axis].max(vertex[axis]);
-            }
-        }
-        let extent = (0..3)
-            .map(|axis| max[axis] - min[axis])
-            .fold(0.0_f64, f64::max)
-            .max(f64::EPSILON);
         let vertices: Vec<[f32; 3]> = mesh
             .vertices_mm
             .iter()
-            .map(|point| point.map(|coordinate| (coordinate / extent) as f32))
+            .map(|point| point.map(|coordinate| coordinate as f32))
             .collect();
+        if vertices
+            .iter()
+            .flatten()
+            .any(|coordinate| !coordinate.is_finite())
+        {
+            return Err("OCCT mesh contains a non-finite vertex".into());
+        }
         let mut faces = Vec::with_capacity(mesh.triangles.len());
         for triangle in mesh.triangles {
             let indices = triangle.map(|index| index as usize);
@@ -2433,28 +3209,82 @@ impl PreviewMesh {
     }
 }
 
-fn draw_primitive_preview(
+fn scene_camera(
+    rect: egui::Rect,
+    objects: &[SceneItem],
+    state: ViewportCameraState,
+) -> SceneCamera {
+    let (sin_yaw, cos_yaw) = state.yaw.sin_cos();
+    let (sin_elevation, cos_elevation) = state.elevation.sin_cos();
+    let right = [cos_yaw, sin_yaw, 0.0];
+    let up = [
+        -sin_yaw * sin_elevation,
+        cos_yaw * sin_elevation,
+        cos_elevation,
+    ];
+    let camera = [
+        sin_yaw * cos_elevation,
+        -cos_yaw * cos_elevation,
+        sin_elevation,
+    ];
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for point in objects.iter().flat_map(|item| item.mesh.vertices.iter()) {
+        let x = dot(*point, right);
+        let y = dot(*point, up);
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+    }
+    if !min_x.is_finite() {
+        min_x = -10.0;
+        max_x = 10.0;
+        min_y = -10.0;
+        max_y = 10.0;
+    }
+    let padding = 24.0_f32.min(rect.width() * 0.1).min(rect.height() * 0.1);
+    let available_width = (rect.width() - padding * 2.0).max(1.0);
+    let available_height = (rect.height() - padding * 2.0).max(1.0);
+    let model_width = (max_x - min_x).max(1.0);
+    let model_height = (max_y - min_y).max(1.0);
+    let scale = (available_width / model_width).min(available_height / model_height)
+        * state.zoom.clamp(0.4, 1.6);
+    SceneCamera {
+        right,
+        up,
+        camera,
+        center_world: [(min_x + max_x) * 0.5, (min_y + max_y) * 0.5],
+        center_screen: rect.center()
+            + Vec2::new(
+                state.pan.x.clamp(-rect.width() * 0.4, rect.width() * 0.4),
+                state.pan.y.clamp(-rect.height() * 0.4, rect.height() * 0.4),
+            ),
+        scale,
+        yaw: state.yaw,
+        elevation: state.elevation,
+        preset: state.preset,
+    }
+}
+
+fn draw_scene_preview(
     painter: &egui::Painter,
     rect: egui::Rect,
-    kind: PrimitiveKind,
-    parameters: [f64; 3],
-    profile: PolygonProfile,
-    arc: ArcFeature,
-    line: LineFeature,
-    open_polyline: OpenPolylineFeature,
-    extrusion_direction: [f64; 3],
-    revolution_angle_deg: f64,
-    transform: TransformParams,
-    yaw: f32,
-    elevation: f32,
-    zoom: f32,
-    pan: Vec2,
+    objects: &[SceneItem],
+    camera: SceneCamera,
+    selected_id: Option<u64>,
+    mode: InteractionMode,
+    active_kind: PrimitiveKind,
+    hover_position: Option<[f64; 3]>,
     wireframe: bool,
-    cached_mesh: Option<&PreviewMesh>,
-    pattern: Option<PatternFeature>,
 ) {
-    let background = Color32::from_rgb(19, 24, 31);
-    painter.rect_filled(rect, egui::CornerRadius::ZERO, background);
+    painter.rect_filled(
+        rect,
+        egui::CornerRadius::ZERO,
+        Color32::from_rgb(19, 24, 31),
+    );
     let grid_stroke = Stroke::new(1.0, Color32::from_rgb(31, 39, 49));
     let grid_spacing = 40.0;
     let mut x = (rect.left() / grid_spacing).floor() * grid_spacing;
@@ -2473,267 +3303,362 @@ fn draw_primitive_preview(
         );
         y += grid_spacing;
     }
-    painter.rect_stroke(
-        rect,
-        egui::CornerRadius::ZERO,
-        Stroke::new(1.0, Color32::from_rgb(62, 68, 78)),
-        egui::StrokeKind::Inside,
-    );
 
-    let parameter_count = kind.parameter_names().len();
-    let invalid = parameters[..parameter_count]
-        .iter()
-        .any(|dimension| !dimension.is_finite() || *dimension <= 0.0)
-        || (kind == PrimitiveKind::Torus && parameters[0] <= parameters[1])
-        || (kind == PrimitiveKind::TruncatedCone && parameters[0] == parameters[1])
-        || (kind == PrimitiveKind::Pipe && parameters[1] >= parameters[0])
-        || (kind == PrimitiveKind::RoundBrilliant && parameters[2] >= parameters[0])
-        || (kind.uses_line() && LineFeature::new(line.start_mm, line.end_mm).is_err())
-        || (kind.uses_open_polyline()
-            && OpenPolylineFeature::from_points(open_polyline.points()).is_err())
-        || (kind == PrimitiveKind::RevolvedSurface
-            && open_polyline.points().iter().any(|point| point[0] <= 1e-9))
-        || (kind == PrimitiveKind::RevolvedBezierSurface
-            && open_polyline.points().iter().any(|point| point[0] <= 1e-9))
-        || (matches!(
-            kind,
-            PrimitiveKind::RevolvedSurface | PrimitiveKind::RevolvedBezierSurface
-        ) && (!revolution_angle_deg.is_finite()
-            || revolution_angle_deg <= 0.0
-            || revolution_angle_deg > 360.0))
-        || (kind == PrimitiveKind::RevolvedSolid
-            && profile.points().iter().any(|point| point[0] <= 1e-9))
-        || (kind.uses_profile() && super::validate_polygon_profile(profile.points()).is_err())
-        || (kind.uses_vector_extrusion()
-            && super::validate_extrusion_direction(extrusion_direction).is_err())
-        || (matches!(
-            kind,
-            PrimitiveKind::ExtrudedPolygon
-                | PrimitiveKind::ExtrudedCircle
-                | PrimitiveKind::ExtrudedEllipse
-        ) && extrusion_direction[2].abs()
-            <= extrusion_direction[0]
-                .hypot(extrusion_direction[1])
-                .hypot(extrusion_direction[2])
-                * 1e-12);
-    if cached_mesh.is_none() && invalid {
-        painter.text(
-            rect.center(),
-            egui::Align2::CENTER_CENTER,
-            if kind.is_curve() {
-                "Enter valid curve values to preview the curve"
-            } else if kind.is_surface() {
-                "Enter valid dimensions to preview the surface"
+    let mut faces = Vec::new();
+    for item in objects {
+        let selected = selected_id == Some(item.data.id);
+        if item.mesh.faces.is_empty() {
+            let points: Vec<_> = item
+                .mesh
+                .vertices
+                .iter()
+                .map(|point| camera.project(*point))
+                .collect();
+            let kind = item.data.model.kind;
+            let closed = !matches!(
+                kind,
+                PrimitiveKind::LineCurve
+                    | PrimitiveKind::OpenPolylineCurve
+                    | PrimitiveKind::BezierCurve
+                    | PrimitiveKind::ArcCurve
+            );
+            let segments = if closed {
+                points.len()
             } else {
-                "Enter valid positive dimensions to preview this solid"
-            },
-            egui::FontId::proportional(18.0),
-            Color32::from_rgb(230, 170, 115),
-        );
-        return;
-    }
-
-    let mesh = if let Some(mesh) = cached_mesh {
-        mesh.clone()
-    } else {
-        let mut mesh = make_preview_mesh(
-            kind,
-            parameters,
-            profile,
-            arc,
-            line,
-            open_polyline,
-            extrusion_direction,
-            revolution_angle_deg,
-        );
-        transform_preview_mesh(
-            &mut mesh,
-            kind,
-            parameters,
-            profile,
-            line,
-            open_polyline,
-            extrusion_direction,
-            transform,
-        );
-        if let Some(pattern) = pattern {
-            mesh = array_preview_mesh(
-                &mesh,
-                pattern,
-                preview_model_extent(
-                    kind,
-                    parameters,
-                    profile,
-                    line,
-                    open_polyline,
-                    extrusion_direction,
-                ),
+                points.len().saturating_sub(1)
+            };
+            let stroke = Stroke::new(
+                if selected { 2.8 } else { 2.0 },
+                if selected {
+                    ACCENT
+                } else {
+                    Color32::from_rgb(99, 210, 193)
+                },
             );
+            for index in 0..segments {
+                if points.is_empty() {
+                    break;
+                }
+                let next = (index + 1) % points.len();
+                painter.line_segment([points[index].position, points[next].position], stroke);
+            }
+            continue;
         }
-        mesh
-    };
-    let cos_yaw = yaw.cos();
-    let sin_yaw = yaw.sin();
-    let cos_elevation = elevation.cos();
-    let sin_elevation = elevation.sin();
-    let right = [cos_yaw, sin_yaw, 0.0];
-    let up = [
-        -sin_yaw * sin_elevation,
-        cos_yaw * sin_elevation,
-        cos_elevation,
-    ];
-    let camera = [
-        sin_yaw * cos_elevation,
-        -cos_yaw * cos_elevation,
-        sin_elevation,
-    ];
-    let camera_points: Vec<[f32; 3]> = mesh
-        .vertices
-        .iter()
-        .map(|point| [dot(*point, right), dot(*point, up), dot(*point, camera)])
-        .collect();
-    let (min_x, max_x, min_y, max_y) = camera_points.iter().fold(
-        (
-            f32::INFINITY,
-            f32::NEG_INFINITY,
-            f32::INFINITY,
-            f32::NEG_INFINITY,
-        ),
-        |(min_x, max_x, min_y, max_y), point| {
-            (
-                min_x.min(point[0]),
-                max_x.max(point[0]),
-                min_y.min(point[1]),
-                max_y.max(point[1]),
-            )
-        },
-    );
-    let padding = 24.0_f32.min(rect.width() * 0.1).min(rect.height() * 0.1);
-    let available_width = (rect.width() - padding * 2.0).max(1.0);
-    let available_height = (rect.height() - padding * 2.0).max(1.0);
-    let model_width = (max_x - min_x).max(f32::EPSILON);
-    let model_height = (max_y - min_y).max(f32::EPSILON);
-    let scale =
-        (available_width / model_width).min(available_height / model_height) * zoom.clamp(0.4, 1.6);
-    let model_center_x = (min_x + max_x) * 0.5;
-    let model_center_y = (min_y + max_y) * 0.5;
-    let center = rect.center()
-        + Vec2::new(
-            pan.x.clamp(-rect.width() * 0.4, rect.width() * 0.4),
-            pan.y.clamp(-rect.height() * 0.4, rect.height() * 0.4),
-        );
-    let projected: Vec<ProjectedPoint> = camera_points
-        .into_iter()
-        .map(|point| ProjectedPoint {
-            position: Pos2::new(
-                center.x + (point[0] - model_center_x) * scale,
-                center.y - (point[1] - model_center_y) * scale,
-            ),
-            depth: point[2],
-        })
-        .collect();
 
-    if kind.is_curve() {
-        let stroke = Stroke::new(2.0, Color32::from_rgb(99, 210, 193));
-        let count = projected.len();
-        let segment_count = if matches!(
-            kind,
-            PrimitiveKind::ArcCurve
-                | PrimitiveKind::LineCurve
-                | PrimitiveKind::OpenPolylineCurve
-                | PrimitiveKind::BezierCurve
-        ) {
-            count.saturating_sub(1)
-        } else {
-            count
-        };
-        for index in 0..segment_count {
-            let next = (index + 1) % count;
-            painter.line_segment(
-                [projected[index].position, projected[next].position],
-                stroke,
-            );
-        }
-        if kind == PrimitiveKind::PolylineCurve {
-            for point in &projected {
-                painter.circle_filled(point.position, 3.5, Color32::WHITE);
+        for face in &item.mesh.faces {
+            if face.indices.len() < 3
+                || face
+                    .indices
+                    .iter()
+                    .any(|index| *index >= item.mesh.vertices.len())
+            {
+                continue;
             }
-        } else if kind == PrimitiveKind::LineCurve {
-            for point in [projected.first(), projected.last()].into_iter().flatten() {
-                painter.circle_filled(point.position, 3.5, Color32::WHITE);
-            }
-        } else if kind == PrimitiveKind::BezierCurve {
-            for point in [projected.first(), projected.last()].into_iter().flatten() {
-                painter.circle_filled(point.position, 3.5, Color32::WHITE);
-            }
-        } else if kind == PrimitiveKind::OpenPolylineCurve {
-            for point in &projected {
-                painter.circle_filled(point.position, 3.5, Color32::WHITE);
-            }
-        }
-        painter.text(
-            Pos2::new(rect.left() + 18.0, rect.bottom() - 20.0),
-            egui::Align2::LEFT_CENTER,
-            format!(
-                "{} · mm · drag orbit · wheel zoom · middle-drag pan",
-                kind.display_name()
-            ),
-            egui::FontId::proportional(13.0),
-            Color32::from_rgb(168, 176, 188),
-        );
-        return;
-    }
-
-    let light = normalize([0.45, -0.6, 0.8]);
-    let mut visible_faces: Vec<_> = mesh
-        .faces
-        .iter()
-        .filter(|face| dot(face.normal, camera) > 0.001)
-        .map(|face| {
-            let depth = face
+            let projected: Vec<_> = face
                 .indices
                 .iter()
-                .map(|index| projected[*index].depth)
-                .sum::<f32>()
-                / face.indices.len() as f32;
-            (depth, face)
-        })
-        .collect();
-    visible_faces.sort_by(|a, b| a.0.total_cmp(&b.0));
-
-    for (_, face) in visible_faces {
-        let points = face
-            .indices
-            .iter()
-            .map(|index| projected[*index].position)
-            .collect::<Vec<_>>();
+                .map(|index| camera.project(item.mesh.vertices[*index]))
+                .collect();
+            let depth =
+                projected.iter().map(|point| point.depth).sum::<f32>() / projected.len() as f32;
+            faces.push((
+                depth,
+                projected
+                    .into_iter()
+                    .map(|point| point.position)
+                    .collect::<Vec<_>>(),
+                face.normal,
+                selected,
+                item.data.model.kind == PrimitiveKind::RoundBrilliant,
+            ));
+        }
+    }
+    faces.sort_by(|left, right| left.0.total_cmp(&right.0));
+    let light = normalize([0.45, -0.6, 0.8]);
+    for (_, points, normal, selected, gemstone) in faces {
         if wireframe {
-            let stroke = Stroke::new(1.2, Color32::from_rgb(226, 183, 112));
+            let stroke = Stroke::new(
+                if selected { 2.1 } else { 1.1 },
+                if selected {
+                    ACCENT
+                } else {
+                    Color32::from_rgb(226, 183, 112)
+                },
+            );
             for index in 0..points.len() {
                 painter.line_segment([points[index], points[(index + 1) % points.len()]], stroke);
             }
         } else {
-            let brightness = 0.50 + 0.50 * dot(face.normal, light).max(0.0);
-            let base_color = if kind == PrimitiveKind::RoundBrilliant {
+            let brightness = 0.50 + 0.50 * dot(normal, light).max(0.0);
+            let base = if selected {
+                [62, 168, 151]
+            } else if gemstone {
                 [91, 177, 204]
             } else {
                 [211, 155, 76]
             };
             painter.add(Shape::convex_polygon(
                 points,
-                shade(base_color, brightness),
-                Stroke::new(1.6, Color32::from_rgb(50, 39, 28)),
+                shade(base, brightness),
+                Stroke::new(
+                    if selected { 1.8 } else { 1.0 },
+                    if selected {
+                        Color32::from_rgb(171, 251, 230)
+                    } else {
+                        Color32::from_rgb(50, 39, 28)
+                    },
+                ),
             ));
         }
     }
 
+    if objects.is_empty() {
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "Blank canvas\nChoose a tool, then click the viewport to place it",
+            egui::FontId::proportional(18.0),
+            Color32::from_rgb(156, 169, 184),
+        );
+    }
+    if let Some(position) = hover_position {
+        let point = camera.project(position.map(|value| value as f32)).position;
+        painter.line_segment(
+            [point + Vec2::new(-7.0, 0.0), point + Vec2::new(7.0, 0.0)],
+            Stroke::new(1.4, ACCENT),
+        );
+        painter.line_segment(
+            [point + Vec2::new(0.0, -7.0), point + Vec2::new(0.0, 7.0)],
+            Stroke::new(1.4, ACCENT),
+        );
+        painter.text(
+            point + Vec2::new(10.0, -10.0),
+            egui::Align2::LEFT_BOTTOM,
+            format!(
+                "{} · {:.2}, {:.2} mm",
+                active_kind.display_name(),
+                position[0],
+                position[1]
+            ),
+            egui::FontId::proportional(12.0),
+            Color32::from_rgb(171, 251, 230),
+        );
+    }
+    let instruction = if mode == InteractionMode::Place {
+        format!(
+            "Place {} · click to add · Esc to select · drag empty space to orbit",
+            active_kind.display_name()
+        )
+    } else {
+        "Select · click an object · drag it to move · drag empty space to orbit".to_owned()
+    };
     painter.text(
-        Pos2::new(rect.left() + 18.0, rect.bottom() - 20.0),
-        egui::Align2::LEFT_CENTER,
-        "Millimetres · drag orbit · wheel zoom · middle-drag pan",
-        egui::FontId::proportional(13.0),
+        Pos2::new(rect.left() + 12.0, rect.bottom() - 12.0),
+        egui::Align2::LEFT_BOTTOM,
+        instruction,
+        egui::FontId::proportional(12.0),
         Color32::from_rgb(168, 176, 188),
     );
+    painter.rect_stroke(
+        rect,
+        egui::CornerRadius::ZERO,
+        Stroke::new(1.0, Color32::from_rgb(62, 68, 78)),
+        egui::StrokeKind::Inside,
+    );
+}
+
+fn pick_scene_object(objects: &[SceneItem], pointer: Pos2, camera: SceneCamera) -> Option<u64> {
+    let mut selected = None;
+    let mut closest_depth = f32::NEG_INFINITY;
+    for item in objects.iter().rev() {
+        if item.mesh.faces.is_empty() {
+            let points: Vec<_> = item
+                .mesh
+                .vertices
+                .iter()
+                .map(|point| camera.project(*point))
+                .collect();
+            let kind = item.data.model.kind;
+            let closed = !matches!(
+                kind,
+                PrimitiveKind::LineCurve
+                    | PrimitiveKind::OpenPolylineCurve
+                    | PrimitiveKind::BezierCurve
+                    | PrimitiveKind::ArcCurve
+            );
+            let segments = if closed {
+                points.len()
+            } else {
+                points.len().saturating_sub(1)
+            };
+            for index in 0..segments {
+                if points.is_empty() {
+                    break;
+                }
+                let next = (index + 1) % points.len();
+                if distance_to_segment(pointer, points[index].position, points[next].position)
+                    <= 8.0
+                {
+                    let depth = (points[index].depth + points[next].depth) * 0.5;
+                    if depth > closest_depth {
+                        selected = Some(item.data.id);
+                        closest_depth = depth;
+                    }
+                }
+            }
+            continue;
+        }
+        for face in &item.mesh.faces {
+            if face.indices.len() < 3
+                || face
+                    .indices
+                    .iter()
+                    .any(|index| *index >= item.mesh.vertices.len())
+            {
+                continue;
+            }
+            let polygon: Vec<_> = face
+                .indices
+                .iter()
+                .map(|index| camera.project(item.mesh.vertices[*index]))
+                .collect();
+            for index in 1..polygon.len() - 1 {
+                if let Some(depth) =
+                    point_in_triangle_depth(pointer, polygon[0], polygon[index], polygon[index + 1])
+                {
+                    if depth > closest_depth {
+                        selected = Some(item.data.id);
+                        closest_depth = depth;
+                    }
+                }
+            }
+        }
+    }
+    selected
+}
+
+fn point_in_triangle_depth(
+    point: Pos2,
+    a: ProjectedPoint,
+    b: ProjectedPoint,
+    c: ProjectedPoint,
+) -> Option<f32> {
+    let cross = |u: Vec2, v: Vec2| u.x * v.y - u.y * v.x;
+    let av = a.position - point;
+    let bv = b.position - point;
+    let cv = c.position - point;
+    let area = cross(b.position - a.position, c.position - a.position);
+    if area.abs() <= f32::EPSILON {
+        return None;
+    }
+    let wa = cross(bv, cv) / area;
+    let wb = cross(cv, av) / area;
+    let wc = cross(av, bv) / area;
+    if wa >= -1e-4 && wb >= -1e-4 && wc >= -1e-4 {
+        Some(wa * a.depth + wb * b.depth + wc * c.depth)
+    } else {
+        None
+    }
+}
+
+fn distance_to_segment(point: Pos2, a: Pos2, b: Pos2) -> f32 {
+    let segment = b - a;
+    let length_squared = segment.length_sq();
+    if length_squared <= f32::EPSILON {
+        return point.distance(a);
+    }
+    let fraction = ((point - a).dot(segment) / length_squared).clamp(0.0, 1.0);
+    point.distance(a + segment * fraction)
+}
+
+fn make_model_preview_mesh_mm(model: PrimitiveModel) -> PreviewMesh {
+    let parameters = model.values();
+    let extent = preview_model_extent(
+        model.kind,
+        parameters,
+        model.profile,
+        model.line.unwrap_or_default(),
+        model.open_polyline.unwrap_or_default(),
+        model.extrusion_direction,
+    );
+    let mut mesh = make_preview_mesh(
+        model.kind,
+        parameters,
+        model.profile,
+        model.arc.unwrap_or_default(),
+        model.line.unwrap_or_default(),
+        model.open_polyline.unwrap_or_default(),
+        model.extrusion_direction,
+        model.revolution_angle_deg,
+    );
+    transform_preview_mesh(
+        &mut mesh,
+        model.kind,
+        parameters,
+        model.profile,
+        model.line.unwrap_or_default(),
+        model.open_polyline.unwrap_or_default(),
+        model.extrusion_direction,
+        model.transform,
+    );
+    if let Some(pattern) = model.pattern {
+        mesh = array_preview_mesh(&mesh, pattern, extent);
+    }
+    for point in &mut mesh.vertices {
+        for coordinate in point {
+            *coordinate *= extent as f32;
+        }
+    }
+    mesh
+}
+
+fn scene_item_from_model(data: SceneObjectData) -> SceneItem {
+    build_scene_item(data).unwrap_or_else(|_| SceneItem {
+        data,
+        mesh: make_model_preview_mesh_mm(data.model),
+        analysis: None,
+    })
+}
+
+fn build_scene_item(data: SceneObjectData) -> Result<SceneItem, Box<dyn Error>> {
+    let model = data.model;
+    let kernel = openjewelcad_cad_ffi::Kernel::from_environment()?;
+    let shape = model.create_shape(&kernel)?;
+    let valid = shape.is_valid()?;
+    let bounds_mm = shape.bounds_mm()?;
+    let (length_mm, volume_mm3, surface_area_mm2, center_of_mass_mm) = if model.kind.is_curve() {
+        (shape.length_mm()?, 0.0, 0.0, [0.0; 3])
+    } else {
+        let properties = shape.mass_properties()?;
+        (
+            0.0,
+            if model.kind.is_surface() {
+                0.0
+            } else {
+                properties[0]
+            },
+            properties[1],
+            [properties[2], properties[3], properties[4]],
+        )
+    };
+    let analysis = ShapeAnalysis {
+        length_mm,
+        volume_mm3,
+        surface_area_mm2,
+        center_of_mass_mm,
+        valid,
+        bounds_mm,
+    };
+    let mesh = if model.kind.is_curve() {
+        make_model_preview_mesh_mm(model)
+    } else {
+        PreviewMesh::from_occt(shape.tessellate(0.05, 0.35)?)?
+    };
+    Ok(SceneItem {
+        data,
+        mesh,
+        analysis: Some(analysis),
+    })
 }
 
 fn array_preview_mesh(base: &PreviewMesh, pattern: PatternFeature, extent: f64) -> PreviewMesh {
@@ -3990,12 +4915,117 @@ fn shade(base: [u8; 3], brightness: f32) -> Color32 {
     Color32::from_rgb(channel(base[0]), channel(base[1]), channel(base[2]))
 }
 
-#[allow(dead_code)]
-fn _keep_vec2_type_import_used(_: Vec2) {}
-
 #[cfg(test)]
 mod preview_tests {
     use super::*;
+
+    #[test]
+    fn workplane_clicks_map_back_to_model_coordinates() {
+        let model = PrimitiveModel::new(PrimitiveKind::Box, [10.0, 8.0, 6.0]).unwrap();
+        let item = SceneItem {
+            data: SceneObjectData { id: 1, model },
+            mesh: PreviewMesh {
+                vertices: vec![[-5.0, -4.0, 0.0], [5.0, 4.0, 6.0]],
+                faces: Vec::new(),
+            },
+            analysis: None,
+        };
+        let rect = egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0));
+        let camera = scene_camera(
+            rect,
+            std::slice::from_ref(&item),
+            ViewportCameraState::for_preset(ViewPreset::Isometric),
+        );
+        let expected = [3.5, -2.25, 0.0];
+        let pointer = camera.project(expected.map(|value| value as f32)).position;
+        let actual = camera.workplane_point(pointer).unwrap();
+        for (actual, expected) in actual.into_iter().zip(expected) {
+            assert!((actual - expected).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn viewport_picking_selects_the_scene_object_under_the_pointer() {
+        let model = PrimitiveModel::new(PrimitiveKind::PlanarSurface, [0.0; 3]).unwrap();
+        let item = SceneItem {
+            data: SceneObjectData { id: 17, model },
+            mesh: PreviewMesh {
+                vertices: vec![[-5.0, -5.0, 0.0], [5.0, -5.0, 0.0], [0.0, 5.0, 0.0]],
+                faces: vec![PreviewFace {
+                    indices: vec![0, 1, 2],
+                    normal: [0.0, 0.0, 1.0],
+                }],
+            },
+            analysis: None,
+        };
+        let rect = egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0));
+        let camera = scene_camera(
+            rect,
+            std::slice::from_ref(&item),
+            ViewportCameraState::for_preset(ViewPreset::Isometric),
+        );
+        let pointer = camera.project([0.0, 0.0, 0.0]).position;
+        assert_eq!(
+            pick_scene_object(std::slice::from_ref(&item), pointer, camera),
+            Some(17)
+        );
+        assert_eq!(
+            pick_scene_object(std::slice::from_ref(&item), Pos2::new(20.0, 20.0), camera),
+            None
+        );
+    }
+
+    #[test]
+    fn front_and_right_viewports_place_on_their_own_construction_planes() {
+        let model = PrimitiveModel::new(PrimitiveKind::Box, [10.0, 8.0, 6.0]).unwrap();
+        let item = SceneItem {
+            data: SceneObjectData { id: 1, model },
+            mesh: PreviewMesh {
+                vertices: vec![[-5.0, -4.0, 0.0], [5.0, 4.0, 6.0]],
+                faces: Vec::new(),
+            },
+            analysis: None,
+        };
+        let rect = egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0));
+        for (preset, expected) in [
+            (ViewPreset::Front, [2.5, 0.0, 3.25]),
+            (ViewPreset::Right, [0.0, 2.5, 3.25]),
+        ] {
+            let camera = scene_camera(
+                rect,
+                std::slice::from_ref(&item),
+                ViewportCameraState::for_preset(preset),
+            );
+            let pointer = camera.project(expected.map(|value| value as f32)).position;
+            let actual = camera.placement_point(pointer).unwrap();
+            for (actual, expected) in actual.into_iter().zip(expected) {
+                assert!((actual - expected).abs() < 1e-5);
+            }
+        }
+    }
+
+    #[test]
+    fn front_view_drag_moves_along_x_and_z() {
+        let model = PrimitiveModel::new(PrimitiveKind::Box, [10.0, 8.0, 6.0]).unwrap();
+        let item = SceneItem {
+            data: SceneObjectData { id: 1, model },
+            mesh: PreviewMesh {
+                vertices: vec![[-5.0, -4.0, 0.0], [5.0, 4.0, 6.0]],
+                faces: Vec::new(),
+            },
+            analysis: None,
+        };
+        let rect = egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0));
+        let camera = scene_camera(
+            rect,
+            std::slice::from_ref(&item),
+            ViewportCameraState::for_preset(ViewPreset::Front),
+        );
+        let delta = camera.drag_delta(Vec2::new(20.0, -10.0)).unwrap();
+        assert!(delta[0] > 0.0);
+        assert!(delta[1].abs() < 1e-6);
+        assert!(delta[2] > 0.0);
+    }
 
     #[test]
     fn angled_closed_profile_preview_tracks_direction_and_stays_fitted() {

@@ -21,7 +21,7 @@ The complete command catalog, dependency mapping, test expectations, and user-re
 
 **Exit:** clean checkout builds reproducibly; one geometry operation runs headlessly and through the ABI; dependency and license inventory is approved.
 
-**Progress:** The Windows MSVC/CMake/vcpkg toolchain is verified and OCCT 8.0.1 is pinned. ABI version 26 creates open lines and polylines, cubic Bezier curves, arcs, polygon/circle/ellipse curves, planar faces, open-curve extrusion surfaces along any non-zero 3D direction, partial/full revolved open-profile surfaces including cubic Bezier curves, closed-profile extrusions along editable 3D directions, and 360° revolved solids through curve → surface → solid workflows; it also supports primitive generators, transforms, world-plane mirrors, booleans, arrays, measurements, validity checks, and tessellation for STL/OBJ export. The Rust/egui desktop app organizes tools by modeling stage, provides a Ctrl+K searchable picker, edits curve control points, direction, closure, extrusion direction, and revolution angle, mirrors models and Boolean tools, and displays exact OCCT results after regeneration. Project version 21 stores revolution angles, revolved Bezier profiles, control points, and solid-extrusion directions; versions 1 through 20 remain readable. Multi-feature history, general curve/surface tools, topology picking, broader jewelry generators, ZBrush-inspired sculpting, and distribution license review remain open.
+**Progress:** The Windows MSVC/CMake/vcpkg toolchain is verified and OCCT 8.0.1 is pinned. ABI version 26 creates open lines and polylines, cubic Bezier curves, arcs, polygon/circle/ellipse curves, planar faces, open-curve extrusion surfaces along any non-zero 3D direction, partial/full revolved open-profile surfaces including cubic Bezier curves, closed-profile extrusions along editable 3D directions, and 360° revolved solids through curve → surface → solid workflows; it also supports primitive generators, transforms, world-plane mirrors, booleans, arrays, measurements, validity checks, and tessellation for STL/OBJ export. The Rust/egui desktop app organizes tools by modeling stage, provides a Ctrl+K searchable picker and a typed CAD command bar, edits curve control points, direction, closure, extrusion direction, and revolution angle, mirrors models and Boolean tools, and displays exact OCCT results after regeneration. Desktop scene version 22 stores multiple stable-ID objects and migrates versions 1–21 as single-object scenes; the editor now has single and four-view layouts with independent camera navigation and view-plane placement. CLI editing continues to write version 21. Multi-feature history, general curve/surface tools, broader jewelry generators, ZBrush-inspired sculpting, and distribution license review remain open.
 
 ## Gate 2 — Geometry foundation
 
@@ -38,10 +38,14 @@ The complete command catalog, dependency mapping, test expectations, and user-re
 
 **Exit:** edits survive save/load and recovery; dependent features regenerate deterministically in tests.
 
+**Progress:** Desktop projects now save ordered scene objects with stable IDs, editable version 21 feature definitions, empty scenes, and version 1–21 migration. The full dependency graph, transactions, recovery snapshots, and undo/redo remain open.
+
 ## Gate 4 — Usable desktop workflow
 
 - Main window, viewport, object selection, properties, command feedback, and background job progress/cancellation.
 - Confirm the UI remains responsive during a representative long operation.
+
+**Progress:** Users can repeatedly place the active tool on the XY workplane, select scene objects from the viewport or object list, move them by dragging or numeric transforms, and save/reopen multi-object scenes. Background task progress/cancellation and long-operation responsiveness remain open.
 
 **Exit:** a reviewer can create, edit, save, reopen, and inspect a basic model.
 

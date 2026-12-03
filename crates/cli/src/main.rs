@@ -1918,6 +1918,212 @@ fn save_model(path: &Path, model: PrimitiveModel) -> Result<(), Box<dyn Error>> 
     Ok(())
 }
 
+const SCENE_PROJECT_VERSION: u32 = 22;
+const MAX_SCENE_OBJECTS: usize = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SceneObjectData {
+    id: u64,
+    model: PrimitiveModel,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct SceneDocument {
+    next_object_id: u64,
+    objects: Vec<SceneObjectData>,
+}
+
+impl SceneDocument {
+    fn new() -> Self {
+        Self {
+            next_object_id: 1,
+            objects: Vec::new(),
+        }
+    }
+
+    fn from_single(model: PrimitiveModel) -> Self {
+        Self {
+            next_object_id: 2,
+            objects: vec![SceneObjectData { id: 1, model }],
+        }
+    }
+
+    fn add_model(&mut self, model: PrimitiveModel) -> Result<u64, Box<dyn Error>> {
+        if self.objects.len() >= MAX_SCENE_OBJECTS {
+            return Err(
+                format!("a project can contain at most {MAX_SCENE_OBJECTS} objects").into(),
+            );
+        }
+        let id = self.next_object_id;
+        let next_id = id
+            .checked_add(1)
+            .ok_or("scene object ID space is exhausted")?;
+        self.objects.push(SceneObjectData { id, model });
+        self.next_object_id = next_id;
+        Ok(id)
+    }
+
+    #[cfg(test)]
+    fn remove_object(&mut self, id: u64) -> bool {
+        let Some(index) = self.objects.iter().position(|object| object.id == id) else {
+            return false;
+        };
+        self.objects.remove(index);
+        true
+    }
+
+    fn serialize(&self) -> Result<String, Box<dyn Error>> {
+        if self.objects.len() > MAX_SCENE_OBJECTS {
+            return Err(
+                format!("a project can contain at most {MAX_SCENE_OBJECTS} objects").into(),
+            );
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        for object in &self.objects {
+            if object.id == 0 || !ids.insert(object.id) {
+                return Err("scene object IDs must be unique positive numbers".into());
+            }
+        }
+        if self.next_object_id == 0
+            || self
+                .objects
+                .iter()
+                .any(|object| object.id >= self.next_object_id)
+        {
+            return Err("next scene object ID must be greater than every saved object ID".into());
+        }
+
+        let mut contents = format!(
+            "OPENJEWELCAD_PROJECT={SCENE_PROJECT_VERSION}\nscene_object_count={}\nnext_object_id={}\n",
+            self.objects.len(), self.next_object_id
+        );
+        for (index, object) in self.objects.iter().enumerate() {
+            contents.push_str(&format!(
+                "object_{index}_id={}\nobject_{index}_model_hex={}\n",
+                object.id,
+                hex_encode(object.model.serialize().as_bytes())
+            ));
+        }
+        Ok(contents)
+    }
+
+    fn parse(contents: &str) -> Result<Self, Box<dyn Error>> {
+        let mut fields = BTreeMap::new();
+        for line in contents.lines() {
+            let (key, value) = line.split_once('=').ok_or("project has a malformed line")?;
+            if fields.insert(key, value).is_some() {
+                return Err(format!("duplicate project field: {key}").into());
+            }
+        }
+        let version = fields
+            .remove("OPENJEWELCAD_PROJECT")
+            .ok_or("unsupported or missing project version")?
+            .parse::<u32>()
+            .map_err(|_| "invalid project version")?;
+        if version != SCENE_PROJECT_VERSION {
+            return Err("unsupported or missing project version".into());
+        }
+        let count = fields
+            .remove("scene_object_count")
+            .ok_or("project is missing scene_object_count")?
+            .parse::<usize>()
+            .map_err(|_| "invalid scene_object_count")?;
+        if count > MAX_SCENE_OBJECTS {
+            return Err(format!("project contains more than {MAX_SCENE_OBJECTS} objects").into());
+        }
+        let next_object_id = fields
+            .remove("next_object_id")
+            .ok_or("project is missing next_object_id")?
+            .parse::<u64>()
+            .map_err(|_| "invalid next_object_id")?;
+        let mut objects = Vec::with_capacity(count);
+        let mut ids = std::collections::BTreeSet::new();
+        for index in 0..count {
+            let id = fields
+                .remove(format!("object_{index}_id").as_str())
+                .ok_or_else(|| format!("project is missing object_{index}_id"))?
+                .parse::<u64>()
+                .map_err(|_| format!("invalid object_{index}_id"))?;
+            if id == 0 || !ids.insert(id) {
+                return Err("scene object IDs must be unique positive numbers".into());
+            }
+            let encoded_model = fields
+                .remove(format!("object_{index}_model_hex").as_str())
+                .ok_or_else(|| format!("project is missing object_{index}_model_hex"))?;
+            let model_contents = hex_decode(encoded_model)?;
+            let model = PrimitiveModel::parse(&model_contents)?;
+            objects.push(SceneObjectData { id, model });
+        }
+        if !fields.is_empty() {
+            return Err(format!(
+                "project contains unknown field: {}",
+                fields.keys().next().unwrap()
+            )
+            .into());
+        }
+        if next_object_id == 0 || objects.iter().any(|object| object.id >= next_object_id) {
+            return Err("next_object_id must be greater than every saved object ID".into());
+        }
+        Ok(Self {
+            next_object_id,
+            objects,
+        })
+    }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut encoded = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        encoded.push(HEX[(byte >> 4) as usize] as char);
+        encoded.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    encoded
+}
+
+fn hex_decode(encoded: &str) -> Result<String, Box<dyn Error>> {
+    if encoded.len() % 2 != 0 {
+        return Err("scene model contains invalid hexadecimal data".into());
+    }
+    let mut bytes = Vec::with_capacity(encoded.len() / 2);
+    for pair in encoded.as_bytes().chunks_exact(2) {
+        let high = hex_digit(pair[0]).ok_or("scene model contains invalid hexadecimal data")?;
+        let low = hex_digit(pair[1]).ok_or("scene model contains invalid hexadecimal data")?;
+        bytes.push((high << 4) | low);
+    }
+    String::from_utf8(bytes).map_err(|_| "scene model is not valid UTF-8".into())
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn save_scene(path: &Path, document: &SceneDocument) -> Result<(), Box<dyn Error>> {
+    let temporary = temporary_path(path);
+    fs::write(&temporary, document.serialize()?)?;
+    if let Err(error) = replace_file(&temporary, path) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+fn load_scene(path: &Path) -> Result<SceneDocument, Box<dyn Error>> {
+    let contents = fs::read_to_string(path)?;
+    if contents.lines().next() == Some("OPENJEWELCAD_PROJECT=22") {
+        SceneDocument::parse(&contents)
+    } else {
+        Ok(SceneDocument::from_single(PrimitiveModel::parse(
+            &contents,
+        )?))
+    }
+}
+
 fn temporary_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
     name.push(format!(".tmp.{}", std::process::id()));
@@ -1947,7 +2153,16 @@ fn replace_file(source: &Path, destination: &Path) -> std::io::Result<()> {
 }
 
 fn load_model(path: &Path) -> Result<PrimitiveModel, Box<dyn Error>> {
-    PrimitiveModel::parse(&fs::read_to_string(path)?)
+    let contents = fs::read_to_string(path)?;
+    if contents.lines().next() == Some("OPENJEWELCAD_PROJECT=22") {
+        let scene = SceneDocument::parse(&contents)?;
+        return match scene.objects.as_slice() {
+            [object] => Ok(object.model),
+            [] => Err("this CLI command needs a project with one object".into()),
+            _ => Err("this CLI command does not edit multi-object scene projects".into()),
+        };
+    }
+    PrimitiveModel::parse(&contents)
 }
 
 fn create_or_edit(
@@ -3363,6 +3578,36 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scene_projects_round_trip_empty_and_multiple_objects() {
+        let mut scene = SceneDocument::new();
+        assert_eq!(
+            SceneDocument::parse(&scene.serialize().unwrap()).unwrap(),
+            scene
+        );
+
+        let first = PrimitiveModel::new(PrimitiveKind::Box, [2.0, 3.0, 4.0]).unwrap();
+        let second = PrimitiveModel::new(PrimitiveKind::Sphere, [1.5, 0.0, 0.0]).unwrap();
+        let first_id = scene.add_model(first).unwrap();
+        let second_id = scene.add_model(second).unwrap();
+        assert_eq!((first_id, second_id), (1, 2));
+        let reopened = SceneDocument::parse(&scene.serialize().unwrap()).unwrap();
+        assert_eq!(reopened, scene);
+
+        assert!(scene.remove_object(first_id));
+        let third_id = scene.add_model(first).unwrap();
+        assert_eq!(third_id, 3, "deleted IDs are not reused");
+    }
+
+    #[test]
+    fn legacy_single_object_project_loads_as_a_scene_object() {
+        let model = PrimitiveModel::new(PrimitiveKind::Box, [2.0, 3.0, 4.0]).unwrap();
+        let scene = SceneDocument::from_single(PrimitiveModel::parse(&model.serialize()).unwrap());
+        assert_eq!(scene.objects.len(), 1);
+        assert_eq!(scene.objects[0].id, 1);
+        assert_eq!(scene.objects[0].model, model);
+    }
 
     #[test]
     fn profile_constructors_create_valid_editable_closed_curves() {

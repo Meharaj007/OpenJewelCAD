@@ -26,7 +26,9 @@ Current implementation:
 - A C++ OCCT kernel exposed through ABI version 26: create solid primitives, open lines and polylines, cubic Bezier curves, arcs, closed polygons, circles, and ellipses; planar faces, exact open line/polyline/arc/Bezier and partial/full revolved-profile surface shells, closed-profile extrusions along editable 3D directions, and revolved solids; transform, mirror, boolean-combine, and array shapes; and report length, mass properties, bounds, and validity.
 - A Rust FFI crate that loads the kernel DLL, checks its ABI version, owns shape handles safely, and converts kernel errors.
 - A Rust desktop app that opens to a project manager with create/open actions, a persisted recent-project list, and a folder browser for `.ojcad` files.
-- A modern dark editor workspace with a left primitive toolbox, fitted and clipped central viewport, isometric/top/front/right views, shaded/edge display modes, right-side dimensions, move/rotate/scale controls, save controls, and OCCT regeneration and validation.
+- A modern dark editor workspace with a left primitive toolbox, an object list, and a fitted central viewport. Switch between one large view and a four-view Top/Front/Right/Perspective layout with independent camera navigation.
+- A multi-object canvas workflow: choose a tool and click a viewport repeatedly to place objects on its construction plane, select objects from the canvas or object list, drag them along the active view's axes, or adjust numeric transforms and regenerate.
+- A persistent CAD command bar: enter a tool name with optional dimensions (for example, `Box 10 10 2`), then click the viewport to place it; use `Select 3`, `Move 1 0 0`, `Top`, `Fit`, `Wireframe`, `Shaded`, or `Save` for common editing actions.
 - World-plane mirror controls for the model and Boolean tool, with live preview, exact OCCT regeneration, and saved mirror settings.
 - A searchable modeling-tool palette, opened with **Ctrl+K**, so curve, surface, solid, and jewelry generators can be found by name.
 - Binary STL and Wavefront OBJ export from OCCT tessellation, available in the editor and command line; mesh output coordinates are millimetres.
@@ -35,7 +37,7 @@ Current implementation:
 - A ring band generator with editable inner diameter, wall thickness, and band width, built and measured as an exact OCCT hollow solid.
 - A round-brilliant gemstone generator with editable girdle diameter, total height, and table diameter. OCCT builds a closed faceted solid that can be transformed, measured, boolean-combined, and exported.
 - An editable polygon profile with 3–64 vertices, live coordinate editing, self-intersection validation, exact OCCT extrusion along an editable 3D direction, and 360° revolve around the Y axis when all profile points stay at positive radius. The curve editor builds dimensioned rectangles, regular polygons, and ring cross sections; generated points stay editable.
-- Rhino-style workflows: create a closed polyline curve, convert it into a planar surface, then extrude or revolve that same profile into a solid. Open line, polyline, arc, and cubic Bezier curves can be extruded along any non-zero 3D direction; open polyline and cubic Bezier profiles can also be revolved around Y through 1°–360° to form valid surface shells. Project version 15 introduced revolved surfaces, version 16 stores world-plane mirror settings, version 17 stores open-curve extrusion directions, version 18 adds directions for closed-profile solids, version 19 adds editable four-point cubic Bezier curves and their extrusion surfaces, version 20 adds revolved cubic Bezier surfaces, and version 21 saves the revolution angle; versions 1 through 20 remain readable.
+- Rhino-style workflows: create a closed polyline curve, convert it into a planar surface, then extrude or revolve that same profile into a solid. Open line, polyline, arc, and cubic Bezier curves can be extruded along any non-zero 3D direction; open polyline and cubic Bezier profiles can also be revolved around Y through 1°–360° to form valid surface shells. Project versions 15–21 added revolved surfaces, world-plane mirrors, editable extrusion directions, Bezier geometry, and revolution angles. Desktop scene documents now use version 22 to store multiple stable-ID objects; versions 1 through 21 remain readable.
 - A circle workflow: create a true OCCT circle curve, convert it to a planar disk, and extrude the same saved radius into a cylinder along a chosen 3D direction. Project version 7 introduced these stages; current saves use version 21.
 - An ellipse workflow: create an exact OCCT ellipse, convert it to a planar face, then extrude the saved X/Y radii into a solid along a chosen 3D direction. Project version 8 introduced these stages; current saves use version 21.
 - An open arc curve with editable radius, start angle, and counter-clockwise sweep. It is saved as an exact OCCT circular edge; introduced in project version 9.
@@ -49,7 +51,7 @@ Current implementation:
 - Unit tests for geometry and feature-graph behavior.
 - A CMake/vcpkg smoke test that builds all eight OCCT solids and verifies their volumes and validity.
 
-The Bezier phase is verified by the Rust workspace tests, the CMake kernel smoke test, and a headless CLI run that created a cubic curve, edited a control point, converted it to a surface, changed its extrusion direction, and inspected the valid OCCT result. The workspace suite covers the Rust geometry/document layers, kernel FFI, CLI project persistence, and viewport preview math. The smoke test covers OCCT curve/surface creation, solid primitives, transforms, booleans, arrays, measurements, and tessellation.
+The Bezier phase is verified by the Rust workspace tests, the CMake kernel smoke test, and a headless CLI run that created a cubic curve, edited a control point, converted it to a surface, changed its extrusion direction, and inspected the valid OCCT result. The CLI suite now also covers multi-object scene persistence, legacy single-object project migration, workplane coordinate mapping, and viewport selection/picking. The smoke test covers OCCT curve/surface creation, solid primitives, transforms, booleans, arrays, measurements, and tessellation.
 
 ## What is next
 
@@ -63,7 +65,7 @@ See the [development roadmap](DEVELOPMENT_ROADMAP.md) for stage gates and the [a
 - **C++ and OCCT:** CAD kernel operations and jewellery geometry.
 - **CMake and Cargo:** native and Rust builds.
 
-The viewport uses a fast curve/profile preview while editing and switches to exact OCCT tessellation after regeneration. Orbit, wheel zoom, middle-button pan, and Fit keep the model easy to frame inside the clipped view. Mesh export uses OCCT tessellation at 0.05 mm linear deflection and 0.35 rad angular deflection. New `.ojcad` saves use version 21; versions 1 through 20 still open.
+The viewport displays every saved scene object together, supports click selection and drag-to-move on the XY workplane, and uses OCCT tessellation after regeneration. Orbit, wheel zoom, middle-button pan, and Fit keep the scene framed inside the clipped view. Mesh export uses OCCT tessellation at 0.05 mm linear deflection and 0.35 rad angular deflection. Desktop `.ojcad` scene saves use version 22 and read legacy versions 1 through 21. The command-line editing tools still write single-object version 21 files.
 
 ## Build and test (Windows)
 

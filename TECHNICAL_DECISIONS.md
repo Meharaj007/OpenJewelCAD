@@ -224,3 +224,27 @@ Record accepted decisions here. Proposed items remain open until reviewed; do no
 - **Reason:** A partial turn is a standard surface-of-revolution tool and gives designers control over open shells without changing their source profile.
 - **Trade-off:** The axis remains +Y and the current tools produce surface shells; partial revolved solids, alternate axes, and angles at or below 0° remain unsupported.
 - **Validation:** Native smoke, Rust FFI, GUI preview math, CLI/project round-trip, and migration tests check a 90° surface's validity, analytic area and bounds, angle limits, and preservation of version 20 full-turn projects.
+
+## TD-029 — Store multiple scene objects and place them in the viewport
+
+- **Status:** Implemented for the initial desktop scene workflow
+- **Decision:** Desktop `.ojcad` files use a version 22 scene envelope containing ordered objects with stable numeric IDs and the existing editable version 21 feature parameters. Versions 1–21 load as one scene object. The active tool places additional objects on the XY workplane; viewport picking and the object list select an object, and drag or numeric transform edits move it. Geometry remains owned by the OCCT kernel behind the Rust wrapper; tessellation is derived preview data.
+- **Reason:** A CAD project needs a persistent scene where users can place and edit more than one model without replacing prior work.
+- **Trade-off:** The first scene format has independent objects rather than a full dependency graph, shared feature history, layers, undo/redo, or cross-object constraints. The command-line editor remains single-object and writes version 21 files.
+- **Validation:** CLI tests cover empty and multi-object round trips, stable IDs after deletion, legacy single-object migration, workplane projection, and scene picking; the desktop Release build and OCCT-backed CLI suite were verified.
+
+## TD-030 — Add a typed CAD command bar
+
+- **Status:** Implemented for the initial viewport workflow
+- **Decision:** Keep a single-line command bar visible in the editor. Map known tool names and fixed editing commands to typed Rust actions; accept optional millimetre dimensions for tools, selection by stable object ID, numeric movement, view presets, display mode, fit, and save.
+- **Reason:** A command-driven workflow makes common CAD actions quick to repeat while keeping the viewport as the place to position new geometry.
+- **Trade-off:** This first version is a fixed command set without command history, macros, arbitrary scripting, undo/redo, or Rhino command aliases beyond the tool names.
+- **Validation:** A Windows Release build completed after the command bar was added. Desktop interaction still needs a live UI walkthrough.
+
+## TD-031 — Provide a four-view CAD layout
+
+- **Status:** Implemented for the initial scene editor
+- **Decision:** Support single-view and four-view layouts with independent camera, zoom, and pan state for Top, Front, Right, and Perspective views. Place new objects on each view's construction plane and move selected objects along that view's axes.
+- **Reason:** Orthographic views make positioning and dimension checks practical while keeping a perspective view available for overall shape inspection.
+- **Trade-off:** View layout and camera state are currently session settings; there is no layer system, multiple selection, gumball, or saved per-project viewport arrangement.
+- **Validation:** Rust tests cover front/right construction-plane mapping and front-view movement; all CLI tests and a Windows Release build passed. A live four-view visual walkthrough remains to be completed.
