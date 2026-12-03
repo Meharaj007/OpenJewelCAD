@@ -384,3 +384,11 @@ Record accepted decisions here. Proposed items remain open until reviewed; do no
 - **Reason:** Jewelry designers need to protect completed stones or components while positioning neighboring parts and settings.
 - **Trade-off:** Lock history is session-only, and the project saves only the current lock state. Layer locks remain an additional coarse control.
 - **Validation:** UI tests cover protected group members, selection and transform exclusion, save/reopen, and lock undo/redo; migration tests cover versions 22–27.
+
+## TD-049 — Delete a multi-object selection atomically
+
+- **Status:** Implemented for the object manager, Delete/Erase command, order-preserving scene undo/redo, and protection of hidden or locked objects
+- **Decision:** Delete removes every visible, unlocked object in the current selection as one scene history edit. The object manager exposes Delete selected, and the command bar accepts Delete or Erase. Hidden objects, object-locked items, and objects on locked layers remain in the scene. Undo restores deleted items at their original positions; redo removes them again.
+- **Reason:** Scene editing needs a predictable way to remove a group of parts without repeating a single-object delete action or losing scene order when undoing.
+- **Trade-off:** Multi-delete uses the existing bounded session history; deletion is not stored as a separate persistent history record.
+- **Validation:** UI/core tests cover mixed selections, locked/hidden protection, original object order, and command-bar Delete/Undo/Redo behavior.

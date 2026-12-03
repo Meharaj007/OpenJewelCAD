@@ -250,6 +250,9 @@ enum SceneEdit {
         index: usize,
         object: SceneObjectData,
     },
+    DeleteMany {
+        objects: Vec<(usize, SceneObjectData)>,
+    },
     Replace {
         before: SceneObjectData,
         after: SceneObjectData,
@@ -313,6 +316,17 @@ impl SceneEdit {
                     remove_scene_object(scene_objects, object.id);
                 } else {
                     insert_scene_object(scene_objects, *index, *object);
+                }
+            }
+            Self::DeleteMany { objects } => {
+                if forward {
+                    for (_, object) in objects {
+                        remove_scene_object(scene_objects, object.id);
+                    }
+                } else {
+                    for (index, object) in objects {
+                        insert_scene_object(scene_objects, *index, *object);
+                    }
                 }
             }
             Self::Replace { before, after } => {
@@ -2187,6 +2201,41 @@ impl CadApp {
         self.set_status(format!("Deleted object {id}"), false);
     }
 
+    fn delete_selected_scene_objects(&mut self) {
+        let objects: Vec<_> = self
+            .scene_objects
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| {
+                self.selected_object_ids.contains(&item.data.id) && item.is_selectable()
+            })
+            .map(|(index, item)| (index, item.data))
+            .collect();
+        if objects.is_empty() {
+            self.set_status("Select visible, unlocked objects to delete.", true);
+            return;
+        }
+
+        let deleted_ids: BTreeSet<_> = objects.iter().map(|(_, object)| object.id).collect();
+        let count = objects.len();
+        let edit = SceneEdit::DeleteMany { objects };
+        edit.apply(&mut self.scene_objects, true);
+        self.record_scene_edit(edit);
+        self.selected_object_ids
+            .retain(|id| !deleted_ids.contains(id));
+        if self
+            .selected_object_id
+            .is_some_and(|id| deleted_ids.contains(&id))
+        {
+            self.selected_object_id = None;
+        }
+        self.refresh_editor_after_history();
+        if self.selected_object_id.is_none() {
+            self.reset_editor_tool();
+        }
+        self.set_status(format!("Deleted {count} selected object(s)."), false);
+    }
+
     fn duplicate_selected_scene_objects(&mut self, delta_mm: [f64; 3]) {
         let selected: Vec<_> = self
             .scene_objects
@@ -3220,6 +3269,7 @@ impl CadApp {
         let mut requested_save_project = false;
         let mut requested_save_project_as = false;
         let mut requested_delete = None;
+        let mut requested_delete_selection = false;
         let mut create_layer_requested = false;
         let mut requested_active_layer = self.active_layer_id;
         let mut requested_layer_visibility = Vec::new();
@@ -3387,6 +3437,18 @@ impl CadApp {
                         .clicked()
                     {
                         requested_ungroup_selection = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            !selected_items.is_empty(),
+                            egui::Button::new("Delete selected"),
+                        )
+                        .on_hover_text(
+                            "Delete selected editable objects; hidden or locked objects stay in the scene",
+                        )
+                        .clicked()
+                    {
+                        requested_delete_selection = true;
                     }
                 });
                 ui.horizontal(|ui| {
@@ -4455,6 +4517,9 @@ impl CadApp {
                 if requested_ungroup_selection {
                     self.ungroup_selected_scene_objects();
                 }
+                if requested_delete_selection {
+                    self.delete_selected_scene_objects();
+                }
                 if requested_hide_selection {
                     self.hide_selected_scene_objects();
                 }
@@ -5416,7 +5481,7 @@ impl CadApp {
                     ui.label(egui::RichText::new("Command:").strong().color(ACCENT));
                     let response = ui.add(
                         egui::TextEdit::singleline(&mut self.command_line)
-                            .hint_text("Box · Line (click endpoints) · Polyline · Move · Undo")
+                            .hint_text("Box · Line · Move · Delete · Undo")
                             .desired_width(f32::INFINITY),
                     );
                     submitted = response.lost_focus()
@@ -5445,6 +5510,10 @@ impl CadApp {
                 if !self.undo_curve_draft_point() {
                     self.undo_scene_edit();
                 }
+                return;
+            }
+            "delete" | "erase" if arguments.is_empty() => {
+                self.delete_selected_scene_objects();
                 return;
             }
             "finish" if arguments.is_empty() => {
@@ -10203,6 +10272,52 @@ mod preview_tests {
         app.redo_scene_edit();
         assert!(app.scene_objects[0].data.locked);
         assert_eq!(app.selected_object_ids, BTreeSet::from([2]));
+    }
+
+    #[test]
+    fn delete_selected_objects_is_atomic_ordered_undoable_and_respects_protection() {
+        let model = PrimitiveModel::new(PrimitiveKind::Box, [10.0, 8.0, 6.0]).unwrap();
+        let mut objects: Vec<_> = (1..=4).map(|id| SceneObjectData::new(id, model)).collect();
+        objects[1].locked = true;
+        objects[2].visible = false;
+
+        let mut app = CadApp::new();
+        app.scene_objects = objects.into_iter().map(scene_item_from_model).collect();
+        app.next_object_id = 5;
+        app.selected_object_id = Some(1);
+        app.selected_object_ids = BTreeSet::from([1, 2, 3, 4]);
+
+        app.run_editor_command("Delete");
+        assert_eq!(
+            app.scene_objects
+                .iter()
+                .map(|item| item.data.id)
+                .collect::<Vec<_>>(),
+            [2, 3]
+        );
+        assert!(app.scene_objects[0].data.locked);
+        assert!(!app.scene_objects[1].data.visible);
+        assert_eq!(app.undo_stack.len(), 1);
+
+        app.run_editor_command("Undo");
+        assert_eq!(
+            app.scene_objects
+                .iter()
+                .map(|item| item.data.id)
+                .collect::<Vec<_>>(),
+            [1, 2, 3, 4]
+        );
+        assert!(app.scene_objects[1].data.locked);
+        assert!(!app.scene_objects[2].data.visible);
+
+        app.run_editor_command("Redo");
+        assert_eq!(
+            app.scene_objects
+                .iter()
+                .map(|item| item.data.id)
+                .collect::<Vec<_>>(),
+            [2, 3]
+        );
     }
 
     #[test]
