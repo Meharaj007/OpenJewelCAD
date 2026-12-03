@@ -352,3 +352,11 @@ Record accepted decisions here. Proposed items remain open until reviewed; do no
 - **Reason:** Designers need fast ways to gather repeated components across a multi-object scene without including hidden or locked geometry.
 - **Trade-off:** This first similarity rule is exact structural equality of feature settings; it does not infer geometric equivalence across different tools or dimensions, and it replaces rather than extends the current selection.
 - **Validation:** UI tests cover same-type objects with different dimensions, same-setting objects at different transforms, and hidden or locked exclusions.
+
+## TD-045 — Hide and show individual scene objects
+
+- **Status:** Implemented for object-list visibility controls, Show hidden, persistence, and session undo/redo
+- **Decision:** Upgrade desktop scene files to version 25 and persist a visibility boolean on every object, defaulting to visible when migrating versions 22–24. Keep object visibility independent from layer visibility. Hidden objects remain in the object list, but are excluded from viewport drawing, picking, selection, transforms, and camera fitting; the eye control or Show hidden restores them. Visibility changes are ordinary session-undoable scene edits.
+- **Reason:** Designers need to isolate parts while keeping them in the project and preserving their layer state.
+- **Trade-off:** Visibility undo history is session-only; the saved project retains visibility but not the undo stack.
+- **Validation:** UI tests cover hidden-object save/reopen, viewport picking and selection exclusion, Hide/Show, and undo/redo; project parsing migrates versions 22–24 to visible-by-default objects.

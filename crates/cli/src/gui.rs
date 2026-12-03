@@ -199,6 +199,16 @@ struct SceneItem {
     layer_color_rgb: [u8; 3],
 }
 
+impl SceneItem {
+    fn is_visible(&self) -> bool {
+        self.data.visible && self.layer_visible
+    }
+
+    fn is_selectable(&self) -> bool {
+        self.is_visible() && !self.layer_locked
+    }
+}
+
 #[derive(Clone)]
 enum SceneEdit {
     Add {
@@ -221,6 +231,9 @@ enum SceneEdit {
     },
     ChangeLayers {
         changes: Vec<(u64, u64, u64)>,
+    },
+    SetVisibility {
+        changes: Vec<(u64, bool, bool)>,
     },
     Move {
         deltas: Vec<(u64, [f64; 3])>,
@@ -292,6 +305,17 @@ impl SceneEdit {
                     }
                 }
             }
+            Self::SetVisibility { changes } => {
+                for (id, before_visible, after_visible) in changes {
+                    if let Some(item) = scene_objects.iter_mut().find(|item| item.data.id == *id) {
+                        item.data.visible = if forward {
+                            *after_visible
+                        } else {
+                            *before_visible
+                        };
+                    }
+                }
+            }
             Self::Move { deltas } => {
                 let direction = if forward { 1.0 } else { -1.0 };
                 for (id, delta) in deltas {
@@ -347,6 +371,7 @@ fn duplicate_scene_object_data(
             id,
             model,
             layer_id: source.layer_id,
+            visible: true,
         });
     }
     Ok((copies, next_id))
@@ -785,8 +810,7 @@ impl CadApp {
             .iter()
             .filter(|item| {
                 self.selected_object_ids.contains(&item.data.id)
-                    && item.layer_visible
-                    && !item.layer_locked
+                    && item.is_selectable()
                     && item.data.layer_id != self.active_layer_id
             })
             .map(|item| (item.data.id, item.data.layer_id, self.active_layer_id))
@@ -809,11 +833,11 @@ impl CadApp {
                 "Assigned {} object(s) to {}.",
                 self.selected_object_ids
                     .iter()
-                    .filter(|id| self
-                        .scene_objects
-                        .iter()
-                        .any(|item| item.data.id == **id
-                            && item.data.layer_id == self.active_layer_id))
+                    .filter(
+                        |id| self.scene_objects.iter().any(|item| item.data.id == **id
+                            && item.is_selectable()
+                            && item.data.layer_id == self.active_layer_id)
+                    )
                     .count(),
                 layer_name
             ),
@@ -829,9 +853,7 @@ impl CadApp {
         let selected: BTreeSet<_> = self
             .scene_objects
             .iter()
-            .filter(|item| {
-                item.data.layer_id == layer_id && item.layer_visible && !item.layer_locked
-            })
+            .filter(|item| item.data.layer_id == layer_id && item.is_selectable())
             .map(|item| item.data.id)
             .collect();
         if selected.is_empty() {
@@ -873,7 +895,7 @@ impl CadApp {
             self.set_status("The selected object no longer exists.", true);
             return;
         };
-        if !anchor.layer_visible || anchor.layer_locked {
+        if !anchor.is_selectable() {
             self.set_status("The selected object is hidden or locked.", false);
             return;
         }
@@ -881,7 +903,7 @@ impl CadApp {
         let selected: BTreeSet<_> = self
             .scene_objects
             .iter()
-            .filter(|item| item.layer_visible && !item.layer_locked)
+            .filter(|item| item.is_selectable())
             .filter(|item| {
                 if compare_feature_settings {
                     models_are_similar(anchor_model, item.data.model)
@@ -902,6 +924,53 @@ impl CadApp {
             format!("Selected {} {description}.", self.selected_object_ids.len()),
             false,
         );
+    }
+
+    fn hide_selected_scene_objects(&mut self) {
+        let changes = self
+            .scene_objects
+            .iter()
+            .filter(|item| self.selected_object_ids.contains(&item.data.id) && item.is_selectable())
+            .map(|item| (item.data.id, item.data.visible, false))
+            .collect();
+        self.apply_object_visibility_changes(changes, "Hid");
+    }
+
+    fn show_all_hidden_scene_objects(&mut self) {
+        let changes = self
+            .scene_objects
+            .iter()
+            .filter(|item| !item.data.visible)
+            .map(|item| (item.data.id, false, true))
+            .collect();
+        self.apply_object_visibility_changes(changes, "Showed");
+    }
+
+    fn set_scene_object_visibility(&mut self, id: u64, visible: bool) {
+        let Some(item) = self.scene_objects.iter().find(|item| item.data.id == id) else {
+            return;
+        };
+        let was_visible = item.data.visible;
+        if was_visible == visible {
+            return;
+        }
+        self.apply_object_visibility_changes(
+            vec![(id, was_visible, visible)],
+            if visible { "Showed" } else { "Hid" },
+        );
+    }
+
+    fn apply_object_visibility_changes(&mut self, changes: Vec<(u64, bool, bool)>, verb: &str) {
+        if changes.is_empty() {
+            self.set_status("No object visibility changes to apply.", false);
+            return;
+        }
+        let count = changes.len();
+        let edit = SceneEdit::SetVisibility { changes };
+        edit.apply(&mut self.scene_objects, true);
+        self.record_scene_edit(edit);
+        self.refresh_editor_after_history();
+        self.set_status(format!("{verb} {count} object(s)."), false);
     }
 
     fn record_scene_edit(&mut self, edit: SceneEdit) {
@@ -968,9 +1037,7 @@ impl CadApp {
             self.scene_objects
                 .iter()
                 .filter(|item| {
-                    self.selected_object_ids.contains(&item.data.id)
-                        && item.layer_visible
-                        && !item.layer_locked
+                    self.selected_object_ids.contains(&item.data.id) && item.is_selectable()
                 })
                 .map(|item| (item.data.id, item.data.model.transform.translation_mm))
                 .collect(),
@@ -1016,7 +1083,7 @@ impl CadApp {
             .filter(|id| {
                 self.scene_objects
                     .iter()
-                    .any(|item| item.data.id == **id && item.layer_visible && !item.layer_locked)
+                    .any(|item| item.data.id == **id && item.is_selectable())
             })
             .map(|id| (*id, delta_mm))
             .collect();
@@ -1030,7 +1097,7 @@ impl CadApp {
         self.selected_object_ids.retain(|id| {
             self.scene_objects
                 .iter()
-                .any(|item| item.data.id == *id && item.layer_visible && !item.layer_locked)
+                .any(|item| item.data.id == *id && item.is_selectable())
         });
         if self
             .selected_object_id
@@ -1121,7 +1188,7 @@ impl CadApp {
                 if let Some(id) = self
                     .scene_objects
                     .iter()
-                    .find(|item| item.layer_visible && !item.layer_locked)
+                    .find(|item| item.is_selectable())
                     .map(|item| item.data.id)
                 {
                     self.load_scene_item_into_editor(id);
@@ -1387,6 +1454,7 @@ impl CadApp {
                             id,
                             model: item.data.model,
                             layer_id: before.layer_id,
+                            visible: before.visible,
                         };
                         if before != after {
                             self.record_scene_edit(SceneEdit::Replace { before, after });
@@ -1513,7 +1581,7 @@ impl CadApp {
         if self
             .scene_objects
             .iter()
-            .any(|item| item.data.id == id && (!item.layer_visible || item.layer_locked))
+            .any(|item| item.data.id == id && !item.is_selectable())
         {
             return;
         }
@@ -1580,7 +1648,7 @@ impl CadApp {
         if self
             .scene_objects
             .iter()
-            .any(|item| item.data.id == id && (!item.layer_visible || item.layer_locked))
+            .any(|item| item.data.id == id && !item.is_selectable())
         {
             return;
         }
@@ -1847,11 +1915,7 @@ impl CadApp {
         let selected: Vec<_> = self
             .scene_objects
             .iter()
-            .filter(|item| {
-                self.selected_object_ids.contains(&item.data.id)
-                    && item.layer_visible
-                    && !item.layer_locked
-            })
+            .filter(|item| self.selected_object_ids.contains(&item.data.id) && item.is_selectable())
             .map(|item| item.data)
             .collect();
         if selected.is_empty() {
@@ -1930,11 +1994,7 @@ impl CadApp {
         let source_objects: Vec<_> = self
             .scene_objects
             .iter()
-            .filter(|item| {
-                self.selected_object_ids.contains(&item.data.id)
-                    && item.layer_visible
-                    && !item.layer_locked
-            })
+            .filter(|item| self.selected_object_ids.contains(&item.data.id) && item.is_selectable())
             .map(|item| item.data)
             .collect();
         if source_objects.is_empty() {
@@ -2031,11 +2091,7 @@ impl CadApp {
         let movable_ids: BTreeSet<_> = self
             .scene_objects
             .iter()
-            .filter(|item| {
-                self.selected_object_ids.contains(&item.data.id)
-                    && item.layer_visible
-                    && !item.layer_locked
-            })
+            .filter(|item| self.selected_object_ids.contains(&item.data.id) && item.is_selectable())
             .map(|item| item.data.id)
             .collect();
         translate_scene_items(&mut self.scene_objects, &movable_ids, delta_mm);
@@ -2056,11 +2112,7 @@ impl CadApp {
         let movable_ids: BTreeSet<_> = self
             .scene_objects
             .iter()
-            .filter(|item| {
-                self.selected_object_ids.contains(&item.data.id)
-                    && item.layer_visible
-                    && !item.layer_locked
-            })
+            .filter(|item| self.selected_object_ids.contains(&item.data.id) && item.is_selectable())
             .map(|item| item.data.id)
             .collect();
         let Some(anchor_mm) = scene_selection_origin(&self.scene_objects, &movable_ids) else {
@@ -2103,11 +2155,7 @@ impl CadApp {
         let movable_ids: BTreeSet<_> = self
             .scene_objects
             .iter()
-            .filter(|item| {
-                self.selected_object_ids.contains(&item.data.id)
-                    && item.layer_visible
-                    && !item.layer_locked
-            })
+            .filter(|item| self.selected_object_ids.contains(&item.data.id) && item.is_selectable())
             .map(|item| item.data.id)
             .collect();
         if movable_ids.is_empty() {
@@ -2135,6 +2183,7 @@ impl CadApp {
                 id: before.id,
                 model: before.model.with_transform(transform)?,
                 layer_id: before.layer_id,
+                visible: before.visible,
             };
             let replacement = build_scene_item(after)?;
             staged.push((index, before, after, replacement));
@@ -2211,10 +2260,7 @@ impl CadApp {
     ) {
         let rotation_delta = rotation_matrix_from_euler(rotation_delta_deg);
         for item in &mut self.scene_objects {
-            if !self.selected_object_ids.contains(&item.data.id)
-                || item.layer_locked
-                || !item.layer_visible
-            {
+            if !self.selected_object_ids.contains(&item.data.id) || !item.is_selectable() {
                 continue;
             }
             let Ok(transform) = transform_about_world_pivot(
@@ -2887,6 +2933,9 @@ impl CadApp {
         let mut requested_layer_selection = None;
         let mut requested_select_by_type = false;
         let mut requested_select_similar = false;
+        let mut requested_hide_selection = false;
+        let mut requested_show_hidden = false;
+        let mut requested_object_visibility = Vec::new();
         let mut layer_name_drafts = self.layer_name_drafts.clone();
         let mut assign_selection_requested = false;
         egui::Frame::new()
@@ -2933,8 +2982,7 @@ impl CadApp {
                             }
                             let has_selectable_objects = self.scene_objects.iter().any(|item| {
                                 item.data.layer_id == layer.id
-                                    && item.layer_visible
-                                    && !item.layer_locked
+                                    && item.is_selectable()
                             });
                             if ui
                                 .add_enabled(
@@ -3010,6 +3058,29 @@ impl CadApp {
                         requested_select_similar = true;
                     }
                 });
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !self.selected_object_ids.is_empty(),
+                            egui::Button::new("Hide"),
+                        )
+                        .on_hover_text("Hide the current selection")
+                        .clicked()
+                    {
+                        requested_hide_selection = true;
+                    }
+                    let has_hidden_objects = self
+                        .scene_objects
+                        .iter()
+                        .any(|item| !item.data.visible);
+                    if ui
+                        .add_enabled(has_hidden_objects, egui::Button::new("Show hidden"))
+                        .on_hover_text("Show all objects hidden individually")
+                        .clicked()
+                    {
+                        requested_show_hidden = true;
+                    }
+                });
                 if self.scene_objects.is_empty() {
                     ui.label(egui::RichText::new("No objects yet · choose a tool and click Place").small().color(Color32::GRAY));
                 } else {
@@ -3036,7 +3107,7 @@ impl CadApp {
                                 layer_name,
                                 if item.layer_locked { " 🔒" } else { "" }
                             );
-                            let response = if item.layer_visible && !item.layer_locked {
+                            let response = if item.is_selectable() {
                                 ui.selectable_label(
                                     self.selected_object_ids.contains(&id),
                                     label,
@@ -3047,6 +3118,17 @@ impl CadApp {
                             if response.clicked() {
                                 requested_selection =
                                     Some((id, ui.input(|input| input.modifiers.command)));
+                            }
+                            if ui
+                                .small_button(if item.data.visible { "◉" } else { "○" })
+                                .on_hover_text(if item.data.visible {
+                                    "Hide this object"
+                                } else {
+                                    "Show this object"
+                                })
+                                .clicked()
+                            {
+                                requested_object_visibility.push((id, !item.data.visible));
                             }
                             if ui
                                 .add_enabled(
@@ -3991,6 +4073,15 @@ impl CadApp {
                 if requested_select_similar {
                     self.select_similar_objects();
                 }
+                if requested_hide_selection {
+                    self.hide_selected_scene_objects();
+                }
+                if requested_show_hidden {
+                    self.show_all_hidden_scene_objects();
+                }
+                for (id, visible) in requested_object_visibility {
+                    self.set_scene_object_visibility(id, visible);
+                }
                 if let Some(id) = requested_delete {
                     self.delete_scene_object(id);
                 } else if let Some((id, additive)) = requested_selection {
@@ -4567,8 +4658,7 @@ impl CadApp {
                                         .iter()
                                         .filter(|item| {
                                             self.selected_object_ids.contains(&item.data.id)
-                                                && item.layer_visible
-                                                && !item.layer_locked
+                                                && item.is_selectable()
                                         })
                                         .map(|item| item.data.id)
                                         .collect(),
@@ -4580,8 +4670,7 @@ impl CadApp {
                                     .iter()
                                     .filter(|item| {
                                         self.selected_object_ids.contains(&item.data.id)
-                                            && item.layer_visible
-                                            && !item.layer_locked
+                                            && item.is_selectable()
                                     })
                                     .map(|item| item.data)
                                     .collect(),
@@ -4992,9 +5081,10 @@ impl CadApp {
             "select" if arguments.len() == 1 => {
                 match arguments[0].parse::<u64>() {
                     Ok(id)
-                        if self.scene_objects.iter().any(|item| {
-                            item.data.id == id && item.layer_visible && !item.layer_locked
-                        }) =>
+                        if self
+                            .scene_objects
+                            .iter()
+                            .any(|item| item.data.id == id && item.is_selectable()) =>
                     {
                         self.load_scene_item_into_editor(id);
                     }
@@ -5070,8 +5160,7 @@ impl CadApp {
                             .iter()
                             .filter(|item| {
                                 self.selected_object_ids.contains(&item.data.id)
-                                    && item.layer_visible
-                                    && !item.layer_locked
+                                    && item.is_selectable()
                             })
                             .map(|item| item.data.id)
                             .collect();
@@ -5816,7 +5905,7 @@ fn nearest_curve_vertex(
     let mut nearest_distance = tolerance_px;
     let mut nearest_depth = f32::NEG_INFINITY;
     for item in objects {
-        if !item.layer_visible || item.layer_locked {
+        if !item.is_selectable() {
             continue;
         }
         if excluded_ids.is_some_and(|ids| ids.contains(&item.data.id)) {
@@ -5991,7 +6080,7 @@ fn scene_camera(
     let mut max_y = f32::NEG_INFINITY;
     for point in objects
         .iter()
-        .filter(|item| item.layer_visible)
+        .filter(|item| item.is_visible())
         .flat_map(|item| item.mesh.vertices.iter())
     {
         let x = dot(*point, right);
@@ -6483,7 +6572,7 @@ fn select_scene_objects_in_rect(
     objects
         .iter()
         .filter_map(|item| {
-            if !item.layer_visible || item.layer_locked {
+            if !item.is_selectable() {
                 return None;
             }
             let projected: Vec<_> = item
@@ -6811,7 +6900,7 @@ fn draw_scene_preview(
         .map(|item| (item, false))
         .chain(copy_preview.objects.iter().map(|item| (item, true)))
     {
-        if !item.layer_visible {
+        if !item.is_visible() {
             continue;
         }
         let selected = selected_ids.contains(&item.data.id)
@@ -7076,7 +7165,7 @@ fn pick_scene_object(objects: &[SceneItem], pointer: Pos2, camera: SceneCamera) 
     let mut selected = None;
     let mut closest_depth = f32::NEG_INFINITY;
     for item in objects.iter().rev() {
-        if !item.layer_visible || item.layer_locked {
+        if !item.is_selectable() {
             continue;
         }
         if item.mesh.faces.is_empty() {
@@ -8550,6 +8639,7 @@ mod preview_tests {
             layer_color_rgb: SceneLayerData::default_layer().color_rgb,
             data: SceneObjectData {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
+                visible: true,
                 id: 1,
                 model,
             },
@@ -8598,6 +8688,7 @@ mod preview_tests {
             layer_color_rgb: SceneLayerData::default_layer().color_rgb,
             data: SceneObjectData {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
+                visible: true,
                 id: 1,
                 model,
             },
@@ -8695,6 +8786,7 @@ mod preview_tests {
             layer_color_rgb: SceneLayerData::default_layer().color_rgb,
             data: SceneObjectData {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
+                visible: true,
                 id,
                 model: PrimitiveModel::new(PrimitiveKind::LineCurve, [0.0; 3]).unwrap(),
             },
@@ -8836,6 +8928,7 @@ mod preview_tests {
             layer_color_rgb: SceneLayerData::default_layer().color_rgb,
             data: SceneObjectData {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
+                visible: true,
                 id,
                 model: PrimitiveModel::new(PrimitiveKind::PlanarSurface, [0.0; 3]).unwrap(),
             },
@@ -8904,6 +8997,7 @@ mod preview_tests {
             layer_color_rgb: SceneLayerData::default_layer().color_rgb,
             data: SceneObjectData {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
+                visible: true,
                 id: 17,
                 model,
             },
@@ -8942,6 +9036,7 @@ mod preview_tests {
             layer_color_rgb: SceneLayerData::default_layer().color_rgb,
             data: SceneObjectData {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
+                visible: true,
                 id: 1,
                 model,
             },
@@ -8978,6 +9073,7 @@ mod preview_tests {
             layer_color_rgb: SceneLayerData::default_layer().color_rgb,
             data: SceneObjectData {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
+                visible: true,
                 id: 1,
                 model,
             },
@@ -9008,6 +9104,7 @@ mod preview_tests {
                 layer_color_rgb: SceneLayerData::default_layer().color_rgb,
                 data: SceneObjectData {
                     layer_id: DEFAULT_SCENE_LAYER_ID,
+                    visible: true,
                     id,
                     model: PrimitiveModel::new(PrimitiveKind::Box, [10.0, 8.0, 6.0]).unwrap(),
                 },
@@ -9106,6 +9203,7 @@ mod preview_tests {
                 .unwrap();
                 SceneObjectData {
                     layer_id: DEFAULT_SCENE_LAYER_ID,
+                    visible: true,
                     id: index as u64 + 1,
                     model: model.with_transform(transform).unwrap(),
                 }
@@ -9141,6 +9239,7 @@ mod preview_tests {
                 .unwrap();
             scene_item_from_model(SceneObjectData {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
+                visible: true,
                 id,
                 model,
             })
@@ -9217,6 +9316,7 @@ mod preview_tests {
             layer_color_rgb: SceneLayerData::default_layer().color_rgb,
             data: SceneObjectData {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
+                visible: true,
                 id: 1,
                 model: PrimitiveModel::new(PrimitiveKind::Box, [2.0, 2.0, 2.0])
                     .unwrap()
@@ -9260,6 +9360,7 @@ mod preview_tests {
                 layer_color_rgb: SceneLayerData::default_layer().color_rgb,
                 data: SceneObjectData {
                     layer_id: DEFAULT_SCENE_LAYER_ID,
+                    visible: true,
                     id,
                     model: PrimitiveModel::new(PrimitiveKind::Box, [10.0, 8.0, 6.0]).unwrap(),
                 },
@@ -9306,16 +9407,19 @@ mod preview_tests {
     fn scene_add_delete_and_replace_history_restores_models_and_order() {
         let first = SceneObjectData {
             layer_id: DEFAULT_SCENE_LAYER_ID,
+            visible: true,
             id: 1,
             model: PrimitiveModel::new(PrimitiveKind::Box, [10.0, 8.0, 6.0]).unwrap(),
         };
         let second = SceneObjectData {
             layer_id: DEFAULT_SCENE_LAYER_ID,
+            visible: true,
             id: 2,
             model: PrimitiveModel::new(PrimitiveKind::Sphere, [4.0, 0.0, 0.0]).unwrap(),
         };
         let third = SceneObjectData {
             layer_id: DEFAULT_SCENE_LAYER_ID,
+            visible: true,
             id: 3,
             model: PrimitiveModel::new(PrimitiveKind::Cylinder, [3.0, 8.0, 0.0]).unwrap(),
         };
@@ -9355,6 +9459,7 @@ mod preview_tests {
             before: first,
             after: SceneObjectData {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
+                visible: true,
                 id: 1,
                 model: PrimitiveModel::new(PrimitiveKind::Box, [20.0, 12.0, 5.0]).unwrap(),
             },
@@ -9366,6 +9471,7 @@ mod preview_tests {
 
         let first_transformed = SceneObjectData {
             layer_id: DEFAULT_SCENE_LAYER_ID,
+            visible: true,
             id: first.id,
             model: first
                 .model
@@ -9377,6 +9483,7 @@ mod preview_tests {
         };
         let second_transformed = SceneObjectData {
             layer_id: DEFAULT_SCENE_LAYER_ID,
+            visible: true,
             id: second.id,
             model: second
                 .model
@@ -9513,6 +9620,83 @@ mod preview_tests {
         assert_eq!(app.selected_object_ids, BTreeSet::from([1, 2, 3]));
         app.select_similar_objects();
         assert_eq!(app.selected_object_ids, BTreeSet::from([1, 2]));
+    }
+
+    #[test]
+    fn object_visibility_persists_and_supports_undo_redo() {
+        let model = PrimitiveModel::new(PrimitiveKind::Box, [10.0, 8.0, 6.0]).unwrap();
+        let hidden_model = model
+            .with_transform(TransformParams {
+                translation_mm: [100.0, 0.0, 0.0],
+                ..TransformParams::IDENTITY
+            })
+            .unwrap();
+        let mut app = CadApp::new();
+        app.scene_objects = vec![
+            scene_item_from_model(SceneObjectData::new(1, hidden_model)),
+            scene_item_from_model(SceneObjectData::new(2, model)),
+        ];
+        app.next_object_id = 3;
+        app.selected_object_id = Some(1);
+        app.selected_object_ids = BTreeSet::from([1]);
+
+        app.hide_selected_scene_objects();
+        assert!(!app.scene_objects[0].data.visible);
+        assert!(!app.scene_objects[0].is_visible());
+        assert!(!app.scene_objects[0].is_selectable());
+        assert!(app.selected_object_ids.is_empty());
+
+        let document = SceneDocument {
+            next_object_id: app.next_object_id,
+            objects: app.scene_objects.iter().map(|item| item.data).collect(),
+            next_layer_id: app.next_scene_layer_id,
+            active_layer_id: app.active_layer_id,
+            layers: app.scene_layers.clone(),
+        };
+        let reopened = SceneDocument::parse(&document.serialize().unwrap()).unwrap();
+        assert!(!reopened.objects[0].visible);
+        assert!(reopened.objects[1].visible);
+        assert!(reopened.layers[0].visible);
+
+        let viewport = egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0));
+        let camera = scene_camera(
+            viewport,
+            &app.scene_objects,
+            ViewportCameraState::for_preset(ViewPreset::Isometric),
+        );
+        let visible_only_camera = scene_camera(
+            viewport,
+            &app.scene_objects[1..],
+            ViewportCameraState::for_preset(ViewPreset::Isometric),
+        );
+        assert_eq!(
+            camera.project([0.0, 0.0, 0.0]).position,
+            visible_only_camera.project([0.0, 0.0, 0.0]).position
+        );
+        assert_eq!(
+            pick_scene_object(
+                &app.scene_objects,
+                camera.project([100.0, 0.0, 0.0]).position,
+                camera
+            ),
+            None
+        );
+        assert_eq!(
+            select_scene_objects_in_rect(&app.scene_objects, camera, viewport, true),
+            [2]
+        );
+
+        app.undo_scene_edit();
+        assert!(app.scene_objects[0].data.visible);
+        assert!(app.scene_objects[0].is_selectable());
+        app.redo_scene_edit();
+        assert!(!app.scene_objects[0].data.visible);
+        app.show_all_hidden_scene_objects();
+        assert!(app.scene_objects[0].data.visible);
+        app.undo_scene_edit();
+        assert!(!app.scene_objects[0].data.visible);
+        app.redo_scene_edit();
+        assert!(app.scene_objects[0].data.visible);
     }
 
     #[test]
@@ -9670,11 +9854,13 @@ mod preview_tests {
         app.scene_objects = vec![
             scene_item_from_model(SceneObjectData {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
+                visible: true,
                 id: 1,
                 model: mirrored,
             }),
             scene_item_from_model(SceneObjectData {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
+                visible: true,
                 id: 2,
                 model: sphere,
             }),
@@ -9750,11 +9936,13 @@ mod preview_tests {
         app.scene_objects = vec![
             scene_item_from_model(SceneObjectData {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
+                visible: true,
                 id: 1,
                 model: mirrored,
             }),
             scene_item_from_model(SceneObjectData {
                 layer_id: DEFAULT_SCENE_LAYER_ID,
+                visible: true,
                 id: 2,
                 model: sphere,
             }),
