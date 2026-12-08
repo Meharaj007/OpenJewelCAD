@@ -101,6 +101,7 @@ struct CadApp {
     array_step_mm: [f64; 3],
     array_angle_step_deg: f64,
     preview_mesh: Option<PreviewMesh>,
+    preview_selected: bool,
     status: String,
     status_is_error: bool,
 }
@@ -178,6 +179,7 @@ impl CadApp {
             array_step_mm: [8.0, 0.0, 0.0],
             array_angle_step_deg: 45.0,
             preview_mesh: None,
+            preview_selected: false,
             status,
             status_is_error,
         }
@@ -193,8 +195,7 @@ impl CadApp {
         self.extrusion_direction = [0.0, 0.0, 1.0];
         self.transform = TransformParams::IDENTITY;
         self.material_density_g_cm3 = 0.0;
-        self.analysis = None;
-        self.preview_mesh = None;
+        self.invalidate_preview();
         self.reset_view();
         self.boolean_enabled = false;
         self.array_enabled = false;
@@ -239,8 +240,7 @@ impl CadApp {
                     self.array_step_mm = pattern.step_mm;
                     self.array_angle_step_deg = pattern.angle_step_deg;
                 }
-                self.analysis = None;
-                self.preview_mesh = None;
+                self.invalidate_preview();
                 self.reset_view();
                 self.project_path = path.to_string_lossy().into_owned();
                 self.page = AppPage::Editor;
@@ -277,8 +277,7 @@ impl CadApp {
                 self.extrusion_direction = [0.0, 0.0, 1.0];
                 self.transform = TransformParams::IDENTITY;
                 self.material_density_g_cm3 = 0.0;
-                self.analysis = None;
-                self.preview_mesh = None;
+                self.invalidate_preview();
                 self.reset_view();
                 self.boolean_enabled = false;
                 self.project_path = path.to_string_lossy().into_owned();
@@ -551,6 +550,12 @@ impl CadApp {
     fn set_status(&mut self, message: impl Into<String>, is_error: bool) {
         self.status = message.into();
         self.status_is_error = is_error;
+    }
+
+    fn invalidate_preview(&mut self) {
+        self.analysis = None;
+        self.preview_mesh = None;
+        self.preview_selected = false;
     }
 
     fn reset_view(&mut self) {
@@ -1463,8 +1468,7 @@ impl CadApp {
                 }
                 changed |= profile_changed;
                 if changed {
-                    self.analysis = None;
-                    self.preview_mesh = None;
+                    self.invalidate_preview();
                     self.set_status(if profile_changed {
                         "Profile changed. Regenerate to validate the curve, surface, or solid."
                     } else if arc_changed {
@@ -1498,8 +1502,7 @@ impl CadApp {
                     if next_kind == PrimitiveKind::ArcSurface {
                         self.parameters_mm[0] = arc_radius;
                     }
-                    self.analysis = None;
-                    self.preview_mesh = None;
+                    self.invalidate_preview();
                     self.set_status(
                         format!("{} created from the saved profile. Regenerate to validate it.", next_kind.display_name()),
                         false,
@@ -1556,8 +1559,7 @@ impl CadApp {
                         });
                     });
                 if transform_changed {
-                    self.analysis = None;
-                    self.preview_mesh = None;
+                    self.invalidate_preview();
                     self.set_status(
                         "Transform changed. Regenerate to validate the solid and update measurements.",
                         false,
@@ -1664,8 +1666,7 @@ impl CadApp {
                         }
                     });
                 if boolean_changed {
-                    self.analysis = None;
-                    self.preview_mesh = None;
+                    self.invalidate_preview();
                     self.set_status(
                         "Boolean inputs changed. Regenerate to calculate the exact result.",
                         false,
@@ -1748,8 +1749,7 @@ impl CadApp {
                         }
                     });
                 if array_changed {
-                    self.analysis = None;
-                    self.preview_mesh = None;
+                    self.invalidate_preview();
                     self.set_status(
                         "Array inputs changed. Regenerate to calculate exact copies.",
                         false,
@@ -1898,8 +1898,7 @@ impl CadApp {
             self.boolean_enabled = false;
             self.array_enabled = false;
         }
-        self.analysis = None;
-        self.preview_mesh = None;
+        self.invalidate_preview();
         self.set_status(
             "Tool changed. Profile points carry from curve to surface to solid.",
             false,
@@ -1996,6 +1995,9 @@ impl CadApp {
     fn show_preview(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.heading("Viewport");
+            if self.preview_selected {
+                ui.label(egui::RichText::new("Selected").small().color(ACCENT));
+            }
             ui.label(
                 egui::RichText::new(if self.wireframe { "Edges" } else { "Shaded" })
                     .small()
@@ -2036,7 +2038,7 @@ impl CadApp {
         });
         ui.add_space(6.0);
         let size = ui.available_size();
-        let (rect, response) = ui.allocate_exact_size(size, Sense::drag());
+        let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
         if response.dragged() {
             let motion = response.drag_motion();
             if response.dragged_by(egui::PointerButton::Middle) {
@@ -2055,7 +2057,14 @@ impl CadApp {
                 self.zoom = (self.zoom * (scroll * 0.0015).exp()).clamp(0.4, 1.6);
             }
         }
-        draw_primitive_preview(
+        let pick_position = if response.clicked() {
+            response
+                .interact_pointer_pos()
+                .filter(|position| rect.contains(*position))
+        } else {
+            None
+        };
+        if let Some(selected) = draw_primitive_preview(
             &ui.painter().with_clip_rect(rect),
             rect,
             self.kind,
@@ -2073,7 +2082,11 @@ impl CadApp {
             self.wireframe,
             self.preview_mesh.as_ref(),
             self.current_array(),
-        );
+            self.preview_selected,
+            pick_position,
+        ) {
+            self.preview_selected = selected;
+        }
     }
 
     fn show_status_bar(&self, ui: &mut egui::Ui) {
@@ -2342,7 +2355,9 @@ fn draw_primitive_preview(
     wireframe: bool,
     cached_mesh: Option<&PreviewMesh>,
     pattern: Option<PatternFeature>,
-) {
+    selected: bool,
+    pick_position: Option<Pos2>,
+) -> Option<bool> {
     let background = Color32::from_rgb(19, 24, 31);
     painter.rect_filled(rect, egui::CornerRadius::ZERO, background);
     let grid_stroke = Stroke::new(1.0, Color32::from_rgb(31, 39, 49));
@@ -2402,7 +2417,7 @@ fn draw_primitive_preview(
             egui::FontId::proportional(18.0),
             Color32::from_rgb(230, 170, 115),
         );
-        return;
+        return Some(false);
     }
 
     let mesh = if let Some(mesh) = cached_mesh {
@@ -2497,7 +2512,6 @@ fn draw_primitive_preview(
         .collect();
 
     if kind.is_curve() {
-        let stroke = Stroke::new(2.0, Color32::from_rgb(99, 210, 193));
         let count = projected.len();
         let segment_count = if matches!(
             kind,
@@ -2507,6 +2521,30 @@ fn draw_primitive_preview(
         } else {
             count
         };
+        let picked = pick_position.is_some_and(|position| {
+            (0..segment_count).any(|index| {
+                let next = (index + 1) % count;
+                point_near_segment(
+                    position,
+                    projected[index].position,
+                    projected[next].position,
+                    6.0,
+                )
+            })
+        });
+        let highlighted = if pick_position.is_some() {
+            picked
+        } else {
+            selected
+        };
+        let stroke = Stroke::new(
+            if highlighted { 3.0 } else { 2.0 },
+            if highlighted {
+                ACCENT
+            } else {
+                Color32::from_rgb(99, 210, 193)
+            },
+        );
         for index in 0..segment_count {
             let next = (index + 1) % count;
             painter.line_segment(
@@ -2531,13 +2569,13 @@ fn draw_primitive_preview(
             Pos2::new(rect.left() + 18.0, rect.bottom() - 20.0),
             egui::Align2::LEFT_CENTER,
             format!(
-                "{} · mm · drag orbit · wheel zoom · middle-drag pan",
+                "{} · click select · click empty space to clear · drag orbit · wheel zoom · middle-drag pan",
                 kind.display_name()
             ),
             egui::FontId::proportional(13.0),
             Color32::from_rgb(168, 176, 188),
         );
-        return;
+        return pick_position.map(|_| picked);
     }
 
     let light = normalize([0.45, -0.6, 0.8]);
@@ -2557,6 +2595,22 @@ fn draw_primitive_preview(
         .collect();
     visible_faces.sort_by(|a, b| a.0.total_cmp(&b.0));
 
+    let picked = pick_position.is_some_and(|position| {
+        visible_faces.iter().any(|(_, face)| {
+            let points = face
+                .indices
+                .iter()
+                .map(|index| projected[*index].position)
+                .collect::<Vec<_>>();
+            point_in_polygon(position, &points)
+        })
+    });
+    let highlighted = if pick_position.is_some() {
+        picked
+    } else {
+        selected
+    };
+
     for (_, face) in visible_faces {
         let points = face
             .indices
@@ -2564,7 +2618,14 @@ fn draw_primitive_preview(
             .map(|index| projected[*index].position)
             .collect::<Vec<_>>();
         if wireframe {
-            let stroke = Stroke::new(1.2, Color32::from_rgb(226, 183, 112));
+            let stroke = Stroke::new(
+                if highlighted { 2.4 } else { 1.2 },
+                if highlighted {
+                    ACCENT
+                } else {
+                    Color32::from_rgb(226, 183, 112)
+                },
+            );
             for index in 0..points.len() {
                 painter.line_segment([points[index], points[(index + 1) % points.len()]], stroke);
             }
@@ -2578,7 +2639,14 @@ fn draw_primitive_preview(
             painter.add(Shape::convex_polygon(
                 points,
                 shade(base_color, brightness),
-                Stroke::new(1.6, Color32::from_rgb(50, 39, 28)),
+                Stroke::new(
+                    if highlighted { 2.4 } else { 1.6 },
+                    if highlighted {
+                        ACCENT
+                    } else {
+                        Color32::from_rgb(50, 39, 28)
+                    },
+                ),
             ));
         }
     }
@@ -2586,10 +2654,82 @@ fn draw_primitive_preview(
     painter.text(
         Pos2::new(rect.left() + 18.0, rect.bottom() - 20.0),
         egui::Align2::LEFT_CENTER,
-        "Millimetres · drag orbit · wheel zoom · middle-drag pan",
+        "mm · click select · click empty space to clear · drag orbit · wheel zoom · middle-drag pan",
         egui::FontId::proportional(13.0),
         Color32::from_rgb(168, 176, 188),
     );
+    pick_position.map(|_| picked)
+}
+
+fn point_in_polygon(point: Pos2, polygon: &[Pos2]) -> bool {
+    if polygon.len() < 3 {
+        return false;
+    }
+
+    let mut inside = false;
+    let mut previous = polygon[polygon.len() - 1];
+    for current in polygon {
+        if point_near_segment(point, previous, *current, 1.0) {
+            return true;
+        }
+        if (current.y > point.y) != (previous.y > point.y) {
+            let crossing_x = (previous.x - current.x) * (point.y - current.y)
+                / (previous.y - current.y)
+                + current.x;
+            if point.x < crossing_x {
+                inside = !inside;
+            }
+        }
+        previous = *current;
+    }
+    inside
+}
+
+fn point_near_segment(point: Pos2, start: Pos2, end: Pos2, tolerance: f32) -> bool {
+    let segment = end - start;
+    let offset = point - start;
+    let segment_length_squared = segment.length_sq();
+    let fraction = if segment_length_squared > f32::EPSILON {
+        (offset.dot(segment) / segment_length_squared).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let closest = start + segment * fraction;
+    (point - closest).length_sq() <= tolerance * tolerance
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{point_in_polygon, point_near_segment};
+    use eframe::egui::pos2;
+
+    #[test]
+    fn viewport_picking_accepts_polygon_interiors_and_edges() {
+        let square = [
+            pos2(0.0, 0.0),
+            pos2(10.0, 0.0),
+            pos2(10.0, 10.0),
+            pos2(0.0, 10.0),
+        ];
+        assert!(point_in_polygon(pos2(5.0, 5.0), &square));
+        assert!(point_in_polygon(pos2(0.0, 5.0), &square));
+        assert!(!point_in_polygon(pos2(12.0, 5.0), &square));
+        assert!(!point_in_polygon(pos2(5.0, 5.0), &square[..2]));
+    }
+
+    #[test]
+    fn viewport_picking_uses_a_pixel_tolerance_for_curve_segments() {
+        let start = pos2(0.0, 0.0);
+        let end = pos2(10.0, 0.0);
+        assert!(point_near_segment(pos2(5.0, 3.0), start, end, 4.0));
+        assert!(!point_near_segment(pos2(5.0, 5.0), start, end, 4.0));
+        assert!(point_near_segment(
+            pos2(2.0, 1.0),
+            pos2(1.0, 1.0),
+            pos2(1.0, 1.0),
+            1.0
+        ));
+    }
 }
 
 fn array_preview_mesh(base: &PreviewMesh, pattern: PatternFeature, extent: f64) -> PreviewMesh {

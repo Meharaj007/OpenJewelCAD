@@ -57,6 +57,7 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <new>
 #include <array>
@@ -1523,6 +1524,45 @@ extern "C" OJCAD_Status ojcad_shape_tessellate(const OJCAD_Shape* shape,
                 Standard_Integer b = 0;
                 Standard_Integer c = 0;
                 triangulation->Triangle(triangle).Get(a, b, c);
+                if (a < 1 || b < 1 || c < 1 ||
+                    a > triangulation->NbNodes() || b > triangulation->NbNodes() ||
+                    c > triangulation->NbNodes()) {
+                    set_error(out_error, OJCAD_STATUS_KERNEL_FAILURE,
+                              "OCCT produced an invalid triangle index");
+                    return OJCAD_STATUS_KERNEL_FAILURE;
+                }
+                const size_t offset_a =
+                    static_cast<size_t>(base + static_cast<uint64_t>(a) - 1) * 3;
+                const size_t offset_b =
+                    static_cast<size_t>(base + static_cast<uint64_t>(b) - 1) * 3;
+                const size_t offset_c =
+                    static_cast<size_t>(base + static_cast<uint64_t>(c) - 1) * 3;
+                const double ab_x = mesh->vertices_xyz[offset_b] -
+                                    mesh->vertices_xyz[offset_a];
+                const double ab_y = mesh->vertices_xyz[offset_b + 1] -
+                                    mesh->vertices_xyz[offset_a + 1];
+                const double ab_z = mesh->vertices_xyz[offset_b + 2] -
+                                    mesh->vertices_xyz[offset_a + 2];
+                const double ac_x = mesh->vertices_xyz[offset_c] -
+                                    mesh->vertices_xyz[offset_a];
+                const double ac_y = mesh->vertices_xyz[offset_c + 1] -
+                                    mesh->vertices_xyz[offset_a + 1];
+                const double ac_z = mesh->vertices_xyz[offset_c + 2] -
+                                    mesh->vertices_xyz[offset_a + 2];
+                const double normal_x = ab_y * ac_z - ab_z * ac_y;
+                const double normal_y = ab_z * ac_x - ab_x * ac_z;
+                const double normal_z = ab_x * ac_y - ab_y * ac_x;
+                const double normal_squared = normal_x * normal_x +
+                                              normal_y * normal_y +
+                                              normal_z * normal_z;
+                if (!std::isfinite(normal_squared)) {
+                    set_error(out_error, OJCAD_STATUS_KERNEL_FAILURE,
+                              "OCCT produced a non-finite triangle");
+                    return OJCAD_STATUS_KERNEL_FAILURE;
+                }
+                constexpr double minimum_normal =
+                    std::numeric_limits<double>::epsilon();
+                if (normal_squared <= minimum_normal * minimum_normal) continue;
                 if (face.Orientation() == TopAbs_REVERSED) std::swap(b, c);
                 mesh->triangle_indices.push_back(static_cast<uint32_t>(base + a - 1));
                 mesh->triangle_indices.push_back(static_cast<uint32_t>(base + b - 1));

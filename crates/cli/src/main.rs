@@ -1708,13 +1708,30 @@ fn create_primitive_shape(
 }
 
 fn save_model(path: &Path, model: PrimitiveModel) -> Result<(), Box<dyn Error>> {
+    write_atomically(path, |writer| {
+        writer.write_all(model.serialize().as_bytes())?;
+        Ok(())
+    })
+}
+
+fn write_atomically(
+    path: &Path,
+    write_contents: impl FnOnce(&mut BufWriter<fs::File>) -> Result<(), Box<dyn Error>>,
+) -> Result<(), Box<dyn Error>> {
     let temporary = temporary_path(path);
-    fs::write(&temporary, model.serialize())?;
-    if let Err(error) = replace_file(&temporary, path) {
+    let result: Result<(), Box<dyn Error>> = (|| {
+        let file = fs::File::create(&temporary)?;
+        let mut writer = BufWriter::new(file);
+        write_contents(&mut writer)?;
+        writer.flush()?;
+        drop(writer);
+        replace_file(&temporary, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
         let _ = fs::remove_file(&temporary);
-        return Err(error.into());
     }
-    Ok(())
+    result
 }
 
 fn temporary_path(path: &Path) -> PathBuf {
@@ -2856,40 +2873,46 @@ fn write_binary_stl(
 ) -> Result<(), Box<dyn Error>> {
     let triangle_count = u32::try_from(mesh.triangles.len())
         .map_err(|_| "STL export is limited to 4,294,967,295 triangles")?;
-    let mut writer = BufWriter::new(fs::File::create(output)?);
-    let mut header = [0_u8; 80];
-    let label = b"Open Jewel CAD binary STL; units are millimetres";
-    header[..label.len()].copy_from_slice(label);
-    writer.write_all(&header)?;
-    writer.write_all(&triangle_count.to_le_bytes())?;
-    for triangle in &mesh.triangles {
-        let a = mesh.vertices_mm[triangle[0] as usize];
-        let b = mesh.vertices_mm[triangle[1] as usize];
-        let c = mesh.vertices_mm[triangle[2] as usize];
-        let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-        let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
-        let normal = [
-            ab[1] * ac[2] - ab[2] * ac[1],
-            ab[2] * ac[0] - ab[0] * ac[2],
-            ab[0] * ac[1] - ab[1] * ac[0],
-        ];
-        let magnitude =
-            (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt();
-        if !magnitude.is_finite() || magnitude <= f64::EPSILON {
-            return Err("mesh contains a degenerate triangle".into());
-        }
-        for coordinate in normal.map(|value| value / magnitude) {
-            write_stl_float(&mut writer, coordinate)?;
-        }
-        for point in [a, b, c] {
-            for coordinate in point {
-                write_stl_float(&mut writer, coordinate)?;
+    write_atomically(output, |writer| {
+        let mut header = [0_u8; 80];
+        let label = b"Open Jewel CAD binary STL; units are millimetres";
+        header[..label.len()].copy_from_slice(label);
+        writer.write_all(&header)?;
+        writer.write_all(&triangle_count.to_le_bytes())?;
+        for triangle in &mesh.triangles {
+            if triangle
+                .iter()
+                .any(|index| *index as usize >= mesh.vertices_mm.len())
+            {
+                return Err("mesh contains an invalid triangle index".into());
             }
+            let a = mesh.vertices_mm[triangle[0] as usize];
+            let b = mesh.vertices_mm[triangle[1] as usize];
+            let c = mesh.vertices_mm[triangle[2] as usize];
+            let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+            let normal = [
+                ab[1] * ac[2] - ab[2] * ac[1],
+                ab[2] * ac[0] - ab[0] * ac[2],
+                ab[0] * ac[1] - ab[1] * ac[0],
+            ];
+            let magnitude =
+                (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt();
+            if !magnitude.is_finite() || magnitude <= f64::EPSILON {
+                return Err("mesh contains a degenerate triangle".into());
+            }
+            for coordinate in normal.map(|value| value / magnitude) {
+                write_stl_float(writer, coordinate)?;
+            }
+            for point in [a, b, c] {
+                for coordinate in point {
+                    write_stl_float(writer, coordinate)?;
+                }
+            }
+            writer.write_all(&0_u16.to_le_bytes())?;
         }
-        writer.write_all(&0_u16.to_le_bytes())?;
-    }
-    writer.flush()?;
-    Ok(())
+        Ok(())
+    })
 }
 
 fn write_stl_float(writer: &mut impl Write, value: f64) -> Result<(), Box<dyn Error>> {
@@ -2905,27 +2928,27 @@ fn write_obj(
     mesh: &openjewelcad_cad_ffi::TriangleMesh,
     output: &Path,
 ) -> Result<(), Box<dyn Error>> {
-    let mut writer = BufWriter::new(fs::File::create(output)?);
-    writeln!(
-        writer,
-        "# Open Jewel CAD triangle mesh; units are millimetres"
-    )?;
-    writeln!(writer, "o OpenJewelCAD")?;
-    for point in &mesh.vertices_mm {
-        if !point.iter().all(|value| value.is_finite()) {
-            return Err("mesh contains a non-finite coordinate".into());
+    write_atomically(output, |writer| {
+        writeln!(
+            writer,
+            "# Open Jewel CAD triangle mesh; units are millimetres"
+        )?;
+        writeln!(writer, "o OpenJewelCAD")?;
+        for point in &mesh.vertices_mm {
+            if !point.iter().all(|value| value.is_finite()) {
+                return Err("mesh contains a non-finite coordinate".into());
+            }
+            writeln!(writer, "v {:.9} {:.9} {:.9}", point[0], point[1], point[2])?;
         }
-        writeln!(writer, "v {:.9} {:.9} {:.9}", point[0], point[1], point[2])?;
-    }
-    for triangle in &mesh.triangles {
-        let indices = triangle.map(|index| index as usize + 1);
-        if indices.iter().any(|index| *index > mesh.vertices_mm.len()) {
-            return Err("mesh contains an invalid triangle index".into());
+        for triangle in &mesh.triangles {
+            let indices = triangle.map(|index| index as usize + 1);
+            if indices.iter().any(|index| *index > mesh.vertices_mm.len()) {
+                return Err("mesh contains an invalid triangle index".into());
+            }
+            writeln!(writer, "f {} {} {}", indices[0], indices[1], indices[2])?;
         }
-        writeln!(writer, "f {} {} {}", indices[0], indices[1], indices[2])?;
-    }
-    writer.flush()?;
-    Ok(())
+        Ok(())
+    })
 }
 
 fn main() {
@@ -3741,5 +3764,32 @@ mod tests {
         assert!(PrimitiveModel::parse(&legacy_with_mirror).is_err());
         assert!(mirror_project(&path.to_string_lossy(), "yz", "sideways").is_err());
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn failed_mesh_exports_preserve_existing_files() {
+        let suffix = std::process::id();
+        let stl_path = env::temp_dir().join(format!("openjewelcad-{suffix}-failed-export.stl"));
+        let obj_path = env::temp_dir().join(format!("openjewelcad-{suffix}-failed-export.obj"));
+        fs::write(&stl_path, b"existing STL").unwrap();
+        fs::write(&obj_path, b"existing OBJ").unwrap();
+        let degenerate_mesh = openjewelcad_cad_ffi::TriangleMesh {
+            vertices_mm: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]],
+            triangles: vec![[0, 1, 2]],
+        };
+        let invalid_index_mesh = openjewelcad_cad_ffi::TriangleMesh {
+            vertices_mm: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+            triangles: vec![[0, 1, 2]],
+        };
+
+        assert!(write_binary_stl(&degenerate_mesh, &stl_path).is_err());
+        assert_eq!(fs::read(&stl_path).unwrap(), b"existing STL");
+        assert!(!temporary_path(&stl_path).exists());
+        assert!(write_obj(&invalid_index_mesh, &obj_path).is_err());
+        assert_eq!(fs::read(&obj_path).unwrap(), b"existing OBJ");
+        assert!(!temporary_path(&obj_path).exists());
+
+        let _ = fs::remove_file(stl_path);
+        let _ = fs::remove_file(obj_path);
     }
 }

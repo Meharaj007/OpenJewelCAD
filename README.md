@@ -26,7 +26,7 @@ Current implementation:
 - A C++ OCCT kernel exposed through ABI version 22: create solid primitives, open lines and polylines, arcs, closed polygons, circles, and ellipses; planar faces, exact open line/polyline/arc and revolved-profile surface shells, extruded profiles, and revolved solids; transform, mirror, boolean-combine, and array shapes; and report length, mass properties, bounds, and validity.
 - A Rust FFI crate that loads the kernel DLL, checks its ABI version, owns shape handles safely, and converts kernel errors.
 - A Rust desktop app that opens to a project manager with create/open actions, a persisted recent-project list, and a folder browser for `.ojcad` files.
-- A modern dark editor workspace with a left primitive toolbox, fitted and clipped central viewport, isometric/top/front/right views, shaded/edge display modes, right-side dimensions, move/rotate/scale controls, save controls, and OCCT regeneration and validation.
+- A modern dark editor workspace with a left primitive toolbox, fitted and clipped central viewport, click-to-select highlighting for the current model, isometric/top/front/right views, shaded/edge display modes, right-side dimensions, move/rotate/scale controls, save controls, and OCCT regeneration and validation.
 - World-plane mirror controls for the model and Boolean tool, with live preview, exact OCCT regeneration, and saved mirror settings.
 - A searchable modeling-tool palette, opened with **Ctrl+K**, so curve, surface, solid, and jewelry generators can be found by name.
 - Binary STL and Wavefront OBJ export from OCCT tessellation, available in the editor and command line; mesh output coordinates are millimetres.

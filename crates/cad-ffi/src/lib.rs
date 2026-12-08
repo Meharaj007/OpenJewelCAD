@@ -1705,6 +1705,45 @@ mod tests {
     }
 
     #[test]
+    fn boolean_tessellation_excludes_degenerate_triangles() {
+        let kernel = kernel();
+        let base = kernel
+            .box_mm(10.0, 8.0, 4.0)
+            .unwrap()
+            .transformed_mm_degrees([1.0, 2.0, 3.0], [0.0, 0.0, 15.0], 1.2)
+            .unwrap()
+            .mirrored(1)
+            .unwrap();
+        let tool = kernel
+            .sphere_mm(2.0)
+            .unwrap()
+            .transformed_mm_degrees([4.0, 0.0, 0.0], [0.0; 3], 1.0)
+            .unwrap();
+        let result = base
+            .boolean_with(&tool, BooleanOperation::Union, 1e-7)
+            .unwrap();
+        assert!(result.is_valid().unwrap());
+
+        let mesh = result.tessellate(0.05, 0.35).unwrap();
+        assert!(!mesh.triangles.is_empty());
+        for triangle in mesh.triangles {
+            let a = mesh.vertices_mm[triangle[0] as usize];
+            let b = mesh.vertices_mm[triangle[1] as usize];
+            let c = mesh.vertices_mm[triangle[2] as usize];
+            let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+            let normal = [
+                ab[1] * ac[2] - ab[2] * ac[1],
+                ab[2] * ac[0] - ab[0] * ac[2],
+                ab[0] * ac[1] - ab[1] * ac[0],
+            ];
+            let magnitude =
+                (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt();
+            assert!(magnitude > f64::EPSILON, "degenerate triangle in mesh");
+        }
+    }
+
+    #[test]
     fn linear_and_polar_arrays_preserve_valid_solid_instances() {
         let kernel = kernel();
         let block = kernel.box_mm(2.0, 2.0, 2.0).unwrap();
