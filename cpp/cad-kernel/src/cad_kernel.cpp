@@ -18,6 +18,9 @@
 #include <BRepLib.hxx>
 #include <BRepCheck_Analyzer.hxx>
 #include <BRepGProp.hxx>
+#include <BRepOffsetAPI_MakeOffset.hxx>
+#include <BRepOffsetAPI_MakeChamfer.hxx>
+#include <BRepFilletAPI_MakeFillet.hxx>
 #include <BRepPrimAPI_MakeBox.hxx>
 #include <BRepPrimAPI_MakeCone.hxx>
 #include <BRepPrimAPI_MakeCylinder.hxx>
@@ -538,7 +541,7 @@ extern "C" OJCAD_Status ojcad_brilliant_gem_create(double diameter_mm, double to
     }, out_shape, out_error);
 }
 
-extern "C" uint32_t ojcad_abi_version(void) { return 26; }
+extern "C" uint32_t ojcad_abi_version(void) { return 27; }
 
 extern "C" OJCAD_Status ojcad_circle_curve_create(double radius_mm,
                                                     OJCAD_Shape** out_shape,
@@ -1287,6 +1290,184 @@ extern "C" OJCAD_Status ojcad_revolved_polygon_create(const double* points_xy_mm
         BRepPrimAPI_MakeRevol revolution(face, axis, 2.0 * std::acos(-1.0), true);
         revolution.Build();
         return revolution.IsDone() ? revolution.Shape() : TopoDS_Shape{};
+    }, out_shape, out_error);
+}
+
+namespace {
+TopoDS_Wire make_wire_from_xy_points(const std::vector<gp_Pnt>& points) {
+    BRepBuilderAPI_MakePolygon wire_builder;
+    for (const gp_Pnt& point : points) wire_builder.Add(point);
+    if (!wire_builder.IsDone()) return TopoDS_Wire{};
+    return wire_builder.Wire();
+}
+}
+
+extern "C" OJCAD_Status ojcad_curve_offset_create(const double* points_xy_mm,
+                                                  uint32_t point_count, double distance_mm,
+                                                  int32_t both_sides,
+                                                  OJCAD_Shape** out_shape, OJCAD_Error* out_error) {
+    clear_error(out_error);
+    if (points_xy_mm == nullptr || out_shape == nullptr) {
+        set_error(out_error, OJCAD_STATUS_INVALID_ARGUMENT,
+                  "curve points and output shape pointer are required");
+        return OJCAD_STATUS_INVALID_ARGUMENT;
+    }
+    *out_shape = nullptr;
+    if (point_count < 2 || point_count > 64) {
+        set_error(out_error, OJCAD_STATUS_INVALID_ARGUMENT,
+                  "curve offset needs 2..=64 points");
+        return OJCAD_STATUS_INVALID_ARGUMENT;
+    }
+    if (!std::isfinite(distance_mm) || distance_mm == 0.0 || std::abs(distance_mm) > 1e7) {
+        set_error(out_error, OJCAD_STATUS_INVALID_ARGUMENT,
+                  "offset distance must be finite, non-zero, and within ±10,000,000 mm");
+        return OJCAD_STATUS_INVALID_ARGUMENT;
+    }
+    auto points = read_xy_points(points_xy_mm, point_count);
+    for (size_t index = 0; index < points.size(); ++index) {
+        const gp_Pnt& point = points[index];
+        if (!std::isfinite(point.X()) || !std::isfinite(point.Y()) ||
+            std::abs(point.X()) > 1e7 || std::abs(point.Y()) > 1e7) {
+            set_error(out_error, OJCAD_STATUS_INVALID_ARGUMENT,
+                      "curve coordinates must be finite and within ±10,000,000 mm");
+            return OJCAD_STATUS_INVALID_ARGUMENT;
+        }
+        if (index > 0) {
+            const gp_Pnt& previous = points[index - 1];
+            const double dx = point.X() - previous.X();
+            const double dy = point.Y() - previous.Y();
+            if (dx * dx + dy * dy <= 1e-16) {
+                set_error(out_error, OJCAD_STATUS_INVALID_ARGUMENT,
+                          "curve segments need distinct consecutive vertices");
+                return OJCAD_STATUS_INVALID_ARGUMENT;
+            }
+        }
+    }
+    return create_shape([points = std::move(points), distance_mm, both_sides]() {
+        TopoDS_Wire wire = make_wire_from_xy_points(points);
+        if (wire.IsNull()) return TopoDS_Shape{};
+        BRepOffsetAPI_MakeOffset offset_builder(wire, distance_mm, 1e-7);
+        offset_builder.Perform();
+        if (!offset_builder.IsDone()) return TopoDS_Shape{};
+        TopoDS_Shape result = offset_builder.Shape();
+        if (both_sides != 0) {
+            BRepOffsetAPI_MakeOffset offset_builder_neg(wire, -distance_mm, 1e-7);
+            offset_builder_neg.Perform();
+            if (!offset_builder_neg.IsDone()) return TopoDS_Shape{};
+            TopoDS_Compound compound;
+            BRep_Builder builder;
+            builder.MakeCompound(compound);
+            builder.Add(compound, result);
+            builder.Add(compound, offset_builder_neg.Shape());
+            return compound;
+        }
+        return result;
+    }, out_shape, out_error);
+}
+
+extern "C" OJCAD_Status ojcad_curve_fillet_create(const double* points_xy_mm,
+                                                  uint32_t point_count, double radius_mm,
+                                                  OJCAD_Shape** out_shape, OJCAD_Error* out_error) {
+    clear_error(out_error);
+    if (points_xy_mm == nullptr || out_shape == nullptr) {
+        set_error(out_error, OJCAD_STATUS_INVALID_ARGUMENT,
+                  "curve points and output shape pointer are required");
+        return OJCAD_STATUS_INVALID_ARGUMENT;
+    }
+    *out_shape = nullptr;
+    if (point_count < 3 || point_count > 64) {
+        set_error(out_error, OJCAD_STATUS_INVALID_ARGUMENT,
+                  "curve fillet needs at least 3 points (2 segments) and at most 64");
+        return OJCAD_STATUS_INVALID_ARGUMENT;
+    }
+    if (!std::isfinite(radius_mm) || radius_mm <= 0.0 || radius_mm > 1e7) {
+        set_error(out_error, OJCAD_STATUS_INVALID_ARGUMENT,
+                  "fillet radius must be finite, positive, and within 10,000,000 mm");
+        return OJCAD_STATUS_INVALID_ARGUMENT;
+    }
+    auto points = read_xy_points(points_xy_mm, point_count);
+    for (size_t index = 0; index < points.size(); ++index) {
+        const gp_Pnt& point = points[index];
+        if (!std::isfinite(point.X()) || !std::isfinite(point.Y()) ||
+            std::abs(point.X()) > 1e7 || std::abs(point.Y()) > 1e7) {
+            set_error(out_error, OJCAD_STATUS_INVALID_ARGUMENT,
+                      "curve coordinates must be finite and within ±10,000,000 mm");
+            return OJCAD_STATUS_INVALID_ARGUMENT;
+        }
+        if (index > 0) {
+            const gp_Pnt& previous = points[index - 1];
+            const double dx = point.X() - previous.X();
+            const double dy = point.Y() - previous.Y();
+            if (dx * dx + dy * dy <= 1e-16) {
+                set_error(out_error, OJCAD_STATUS_INVALID_ARGUMENT,
+                          "curve segments need distinct consecutive vertices");
+                return OJCAD_STATUS_INVALID_ARGUMENT;
+            }
+        }
+    }
+    return create_shape([points = std::move(points), radius_mm]() {
+        TopoDS_Wire wire = make_wire_from_xy_points(points);
+        if (wire.IsNull()) return TopoDS_Shape{};
+        BRepFilletAPI_MakeFillet fillet_builder(wire);
+        for (TopExp_Explorer explorer(wire, TopAbs_EDGE); explorer.More(); explorer.Next()) {
+            const TopoDS_Edge edge = TopoDS::Edge(explorer.Current());
+            fillet_builder.Add(radius_mm, edge);
+        }
+        fillet_builder.Build();
+        return fillet_builder.IsDone() ? fillet_builder.Shape() : TopoDS_Shape{};
+    }, out_shape, out_error);
+}
+
+extern "C" OJCAD_Status ojcad_curve_chamfer_create(const double* points_xy_mm,
+                                                   uint32_t point_count, double distance_mm,
+                                                   OJCAD_Shape** out_shape, OJCAD_Error* out_error) {
+    clear_error(out_error);
+    if (points_xy_mm == nullptr || out_shape == nullptr) {
+        set_error(out_error, OJCAD_STATUS_INVALID_ARGUMENT,
+                  "curve points and output shape pointer are required");
+        return OJCAD_STATUS_INVALID_ARGUMENT;
+    }
+    *out_shape = nullptr;
+    if (point_count < 3 || point_count > 64) {
+        set_error(out_error, OJCAD_STATUS_INVALID_ARGUMENT,
+                  "curve chamfer needs at least 3 points (2 segments) and at most 64");
+        return OJCAD_STATUS_INVALID_ARGUMENT;
+    }
+    if (!std::isfinite(distance_mm) || distance_mm <= 0.0 || distance_mm > 1e7) {
+        set_error(out_error, OJCAD_STATUS_INVALID_ARGUMENT,
+                  "chamfer distance must be finite, positive, and within 10,000,000 mm");
+        return OJCAD_STATUS_INVALID_ARGUMENT;
+    }
+    auto points = read_xy_points(points_xy_mm, point_count);
+    for (size_t index = 0; index < points.size(); ++index) {
+        const gp_Pnt& point = points[index];
+        if (!std::isfinite(point.X()) || !std::isfinite(point.Y()) ||
+            std::abs(point.X()) > 1e7 || std::abs(point.Y()) > 1e7) {
+            set_error(out_error, OJCAD_STATUS_INVALID_ARGUMENT,
+                      "curve coordinates must be finite and within ±10,000,000 mm");
+            return OJCAD_STATUS_INVALID_ARGUMENT;
+        }
+        if (index > 0) {
+            const gp_Pnt& previous = points[index - 1];
+            const double dx = point.X() - previous.X();
+            const double dy = point.Y() - previous.Y();
+            if (dx * dx + dy * dy <= 1e-16) {
+                set_error(out_error, OJCAD_STATUS_INVALID_ARGUMENT,
+                          "curve segments need distinct consecutive vertices");
+                return OJCAD_STATUS_INVALID_ARGUMENT;
+            }
+        }
+    }
+    return create_shape([points = std::move(points), distance_mm]() {
+        TopoDS_Wire wire = make_wire_from_xy_points(points);
+        if (wire.IsNull()) return TopoDS_Shape{};
+        BRepOffsetAPI_MakeChamfer chamfer_builder(wire);
+        for (TopExp_Explorer explorer(wire, TopAbs_EDGE); explorer.More(); explorer.Next()) {
+            const TopoDS_Edge edge = TopoDS::Edge(explorer.Current());
+            chamfer_builder.Add(distance_mm, distance_mm, edge);
+        }
+        chamfer_builder.Build();
+        return chamfer_builder.IsDone() ? chamfer_builder.Shape() : TopoDS_Shape{};
     }, out_shape, out_error);
 }
 

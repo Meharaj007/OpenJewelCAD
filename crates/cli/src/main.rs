@@ -1,3 +1,4 @@
+#[cfg(feature = "gui")]
 mod gui;
 
 use openjewelcad_cad_ffi::{Kernel, Shape};
@@ -47,6 +48,9 @@ enum PrimitiveKind {
     ExtrudedCircle,
     ExtrudedEllipse,
     RevolvedSolid,
+    CurveFillet,
+    CurveChamfer,
+    CurveOffset,
 }
 
 impl PrimitiveKind {
@@ -82,12 +86,18 @@ impl PrimitiveKind {
             Self::ExtrudedCircle => "extruded-circle",
             Self::ExtrudedEllipse => "extruded-ellipse",
             Self::RevolvedSolid => "revolved-solid",
+            Self::CurveFillet => "curve-fillet",
+            Self::CurveChamfer => "curve-chamfer",
+            Self::CurveOffset => "curve-offset",
         }
     }
 
     fn from_name(name: &str) -> Option<Self> {
         match name {
             "box" => Some(Self::Box),
+            "curve-fillet" => Some(Self::CurveFillet),
+            "curve-chamfer" => Some(Self::CurveChamfer),
+            "curve-offset" => Some(Self::CurveOffset),
             "cylinder" => Some(Self::Cylinder),
             "cone" => Some(Self::Cone),
             "truncated-cone" => Some(Self::TruncatedCone),
@@ -153,6 +163,9 @@ impl PrimitiveKind {
             Self::ExtrudedCircle => "Extruded circle",
             Self::ExtrudedEllipse => "Extruded ellipse",
             Self::RevolvedSolid => "Revolved solid",
+            Self::CurveFillet => "Curve fillet",
+            Self::CurveChamfer => "Curve chamfer",
+            Self::CurveOffset => "Curve offset",
         }
     }
 
@@ -183,6 +196,9 @@ impl PrimitiveKind {
             Self::ExtrudedCircle => &["radius_mm", "height_mm"],
             Self::ExtrudedEllipse => &["radius_x_mm", "radius_y_mm", "height_mm"],
             Self::RevolvedSolid => &[],
+            Self::CurveFillet => &["radius_mm"],
+            Self::CurveChamfer => &["distance_mm"],
+            Self::CurveOffset => &["distance_mm", "both_sides"],
         }
     }
 
@@ -215,6 +231,9 @@ impl PrimitiveKind {
             Self::ExtrudedCircle => &["Radius", "Extrusion height"],
             Self::ExtrudedEllipse => &["X radius", "Y radius", "Extrusion height"],
             Self::RevolvedSolid => &[],
+            Self::CurveFillet => &["Radius", ""],
+            Self::CurveChamfer => &["Distance", ""],
+            Self::CurveOffset => &["Distance", "Both sides (0/1)"],
         }
     }
 
@@ -245,6 +264,9 @@ impl PrimitiveKind {
             Self::ExtrudedCircle => [5.0, 5.0, 0.0],
             Self::ExtrudedEllipse => [5.0, 3.0, 5.0],
             Self::RevolvedSolid => [0.0; 3],
+            Self::CurveFillet => [1.0, 0.0, 0.0],
+            Self::CurveChamfer => [1.0, 0.0, 0.0],
+            Self::CurveOffset => [1.0, 1.0, 0.0],
         }
     }
 
@@ -287,6 +309,9 @@ impl PrimitiveKind {
                 | Self::ArcCurve
                 | Self::CircleCurve
                 | Self::EllipseCurve
+                | Self::CurveFillet
+                | Self::CurveChamfer
+                | Self::CurveOffset
         )
     }
 
@@ -1418,6 +1443,13 @@ impl PrimitiveModel {
         }
         if kind == PrimitiveKind::RevolvedBezierSurface && version < 20 {
             return Err("revolved Bezier surface projects require version 20 or newer".into());
+        }
+        if matches!(
+            kind,
+            PrimitiveKind::CurveFillet | PrimitiveKind::CurveChamfer | PrimitiveKind::CurveOffset
+        ) && version < 28
+        {
+            return Err("curve fillet/chamfer/offset projects require version 28 or newer".into());
         }
         let revolution_angle_deg = if matches!(
             kind,
@@ -2956,6 +2988,72 @@ fn close_curve_project(file: &str) -> Result<(), Box<dyn Error>> {
     inspect(path)
 }
 
+fn curve_fillet_project(file: &str, kind: PrimitiveKind, radius_mm: f64) -> Result<(), Box<dyn Error>> {
+    let path = Path::new(file);
+    let mut model = load_model(path)?;
+    if !model.kind.is_curve() {
+        return Err("curve-fillet requires a curve project (line, polyline, arc, circle, ellipse, bezier)".into());
+    }
+    if radius_mm <= 0.0 {
+        return Err("fillet radius must be positive".into());
+    }
+    let profile = model.profile.clone();
+    if profile.points().is_empty() {
+        return Err("curve-fillet requires a curve with points (use profile-point or open-curve-point)".into());
+    }
+    model.kind = kind;
+    model.parameters_mm = [radius_mm, 0.0, 0.0];
+    let kernel = Kernel::from_environment()?;
+    if !model.create_shape(&kernel)?.is_valid()? {
+        return Err("fillet operation produced invalid geometry; project was not changed".into());
+    }
+    save_model(path, model)?;
+    inspect(path)
+}
+
+fn curve_chamfer_project(file: &str, kind: PrimitiveKind, distance_mm: f64) -> Result<(), Box<dyn Error>> {
+    let path = Path::new(file);
+    let mut model = load_model(path)?;
+    if !model.kind.is_curve() {
+        return Err("curve-chamfer requires a curve project (line, polyline, arc, circle, ellipse, bezier)".into());
+    }
+    if distance_mm <= 0.0 {
+        return Err("chamfer distance must be positive".into());
+    }
+    let profile = model.profile.clone();
+    if profile.points().is_empty() {
+        return Err("curve-chamfer requires a curve with points (use profile-point or open-curve-point)".into());
+    }
+    model.kind = kind;
+    model.parameters_mm = [distance_mm, 0.0, 0.0];
+    let kernel = Kernel::from_environment()?;
+    if !model.create_shape(&kernel)?.is_valid()? {
+        return Err("chamfer operation produced invalid geometry; project was not changed".into());
+    }
+    save_model(path, model)?;
+    inspect(path)
+}
+
+fn curve_offset_project(file: &str, kind: PrimitiveKind, distance_mm: f64, both_sides: i32) -> Result<(), Box<dyn Error>> {
+    let path = Path::new(file);
+    let mut model = load_model(path)?;
+    if !model.kind.is_curve() {
+        return Err("curve-offset requires a curve project (line, polyline, arc, circle, ellipse, bezier)".into());
+    }
+    let profile = model.profile.clone();
+    if profile.points().is_empty() {
+        return Err("curve-offset requires a curve with points (use profile-point or open-curve-point)".into());
+    }
+    model.kind = kind;
+    model.parameters_mm = [distance_mm, if both_sides != 0 { 1.0 } else { 0.0 }, 0.0];
+    let kernel = Kernel::from_environment()?;
+    if !model.create_shape(&kernel)?.is_valid()? {
+        return Err("offset operation produced invalid geometry; project was not changed".into());
+    }
+    save_model(path, model)?;
+    inspect(path)
+}
+
 fn update_profile_project(file: &str, profile: PolygonProfile) -> Result<(), Box<dyn Error>> {
     let path = Path::new(file);
     let mut model = load_model(path)?;
@@ -3338,8 +3436,20 @@ fn pattern_project(file: &str, pattern: PatternFeature) -> Result<(), Box<dyn Er
 fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = env::args().skip(1).collect();
     match args.as_slice() {
+        #[cfg(feature = "gui")]
         [] => launch_gui(),
+        #[cfg(not(feature = "gui"))]
+        [] => {
+            print_help();
+            Err("GUI not available: build with --features gui".into())
+        }
+        #[cfg(feature = "gui")]
         [command] if command == "gui" => launch_gui(),
+        #[cfg(not(feature = "gui"))]
+        [command] if command == "gui" => {
+            print_help();
+            Err("GUI not available: build with --features gui".into())
+        }
         [command] if command == "--help" || command == "help" => {
             print_help();
             Ok(())
@@ -3692,6 +3802,15 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
         [command, file] if command == "curve-reverse" => reverse_curve_project(file),
         [command, file] if command == "curve-close" => close_curve_project(file),
+        [command, file, radius] if command == "curve-fillet" && matches!(command.as_str(), "new" | "edit") => {
+            curve_fillet_project(file, PrimitiveKind::CurveFillet, radius.parse()?)
+        }
+        [command, file, distance] if command == "curve-chamfer" && matches!(command.as_str(), "new" | "edit") => {
+            curve_chamfer_project(file, PrimitiveKind::CurveChamfer, distance.parse()?)
+        }
+        [command, file, distance, both_sides] if command == "curve-offset" && matches!(command.as_str(), "new" | "edit") => {
+            curve_offset_project(file, PrimitiveKind::CurveOffset, distance.parse()?, both_sides.parse()?)
+        }
         [command, file] if command == "profile-add" => add_profile_point(file),
         [command, file] if command == "open-curve-add" => add_open_polyline_point(file),
         [command, file, index] if command == "profile-remove" => {
@@ -3725,10 +3844,16 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
 }
 
+#[cfg(feature = "gui")]
 fn launch_gui() -> Result<(), Box<dyn Error>> {
     gui::launch().map_err(|error| -> Box<dyn Error> {
         format!("could not start Open Jewel CAD: {error}").into()
     })
+}
+
+#[cfg(not(feature = "gui"))]
+fn launch_gui() -> Result<(), Box<dyn Error>> {
+    Err("GUI not available: build with --features gui".into())
 }
 
 fn print_help() {

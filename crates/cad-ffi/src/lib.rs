@@ -5,11 +5,12 @@
 
 use std::env;
 use std::error::Error;
-use std::ffi::{c_char, c_void, CStr};
+use std::ffi::{c_char, c_int, c_void, CStr};
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::Arc;
+
 
 type BoxCreate = unsafe extern "C" fn(f64, f64, f64, *mut *mut c_void, *mut CError) -> i32;
 type CreateOne = unsafe extern "C" fn(f64, *mut *mut c_void, *mut CError) -> i32;
@@ -22,6 +23,10 @@ type CreateSix =
     unsafe extern "C" fn(f64, f64, f64, f64, f64, f64, *mut *mut c_void, *mut CError) -> i32;
 type CreateSeven =
     unsafe extern "C" fn(f64, f64, f64, f64, f64, f64, f64, *mut *mut c_void, *mut CError) -> i32;
+type CurveOffset =
+    unsafe extern "C" fn(*const f64, u32, f64, i32, *mut *mut c_void, *mut CError) -> i32;
+type CurveFilletChamfer =
+    unsafe extern "C" fn(*const f64, u32, f64, *mut *mut c_void, *mut CError) -> i32;
 type AbiVersion = unsafe extern "C" fn() -> u32;
 type Volume = unsafe extern "C" fn(*const c_void, *mut f64, *mut CError) -> i32;
 type IsValid = unsafe extern "C" fn(*const c_void, *mut i32, *mut CError) -> i32;
@@ -77,8 +82,22 @@ unsafe extern "system" {
     fn GetLastError() -> u32;
 }
 
+#[cfg(not(windows))]
+#[link(name = "dl")]
+unsafe extern "C" {
+    fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn dlclose(handle: *mut c_void) -> c_int;
+    fn dlerror() -> *const c_char;
+}
+
+const RTLD_LAZY: c_int = 0x00001;
+const RTLD_GLOBAL: c_int = 0x00100;
+
+#[cfg(windows)]
+const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
+
 struct KernelLibrary {
-    #[cfg(windows)]
     handle: NonNull<c_void>,
 }
 
@@ -89,7 +108,6 @@ impl KernelLibrary {
             use std::os::windows::ffi::OsStrExt;
             let load_path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
             let wide: Vec<u16> = load_path.as_os_str().encode_wide().chain(Some(0)).collect();
-            const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
             let handle = unsafe {
                 LoadLibraryExW(
                     wide.as_ptr(),
@@ -107,10 +125,27 @@ impl KernelLibrary {
         }
         #[cfg(not(windows))]
         {
-            let _ = path;
-            Err(KernelError::Load(
-                "the CAD kernel wrapper currently supports Windows only".into(),
-            ))
+            use std::ffi::CString;
+            let path_str = path.to_string_lossy();
+            let c_path = CString::new(path_str.as_ref()).map_err(|_| {
+                KernelError::Load("kernel path contains null bytes".into())
+            })?;
+            let handle = unsafe { dlopen(c_path.as_ptr(), RTLD_LAZY | RTLD_GLOBAL) };
+            if handle.is_null() {
+                let error = unsafe { dlerror() };
+                let error_msg = if error.is_null() {
+                    "unknown error".to_string()
+                } else {
+                    unsafe { CStr::from_ptr(error) }.to_string_lossy().into_owned()
+                };
+                return Err(KernelError::Load(format!(
+                    "dlopen failed: {}",
+                    error_msg
+                )));
+            }
+            return Ok(Self {
+                handle: NonNull::new(handle).unwrap(),
+            });
         }
     }
 
@@ -124,15 +159,18 @@ impl KernelLibrary {
                     String::from_utf8_lossy(&name[..name.len().saturating_sub(1)])
                 )));
             }
-            // Function pointer types are paired with the C declarations in cad_kernel.h.
             Ok(unsafe { std::mem::transmute_copy(&symbol) })
         }
         #[cfg(not(windows))]
         {
-            let _ = name;
-            Err(KernelError::Load(
-                "the CAD kernel wrapper currently supports Windows only".into(),
-            ))
+            let symbol = unsafe { dlsym(self.handle.as_ptr(), name.as_ptr().cast()) };
+            if symbol.is_null() {
+                return Err(KernelError::Load(format!(
+                    "kernel is missing symbol {}",
+                    String::from_utf8_lossy(&name[..name.len().saturating_sub(1)])
+                )));
+            }
+            Ok(unsafe { std::mem::transmute_copy(&symbol) })
         }
     }
 }
@@ -142,6 +180,10 @@ impl Drop for KernelLibrary {
         #[cfg(windows)]
         unsafe {
             FreeLibrary(self.handle.as_ptr());
+        }
+        #[cfg(not(windows))]
+        unsafe {
+            dlclose(self.handle.as_ptr());
         }
     }
 }
@@ -206,6 +248,9 @@ struct Api {
     extruded_arc_surface_create: CreateFour,
     extruded_arc_surface_vector_create: CreateSeven,
     line_curve_create: CreateFour,
+    curve_offset_create: CurveOffset,
+    curve_fillet_create: CurveFilletChamfer,
+    curve_chamfer_create: CurveFilletChamfer,
     volume: Volume,
     is_valid: IsValid,
     bounds: Bounds,
@@ -236,9 +281,9 @@ impl Kernel {
         let api = unsafe {
             let abi_version: AbiVersion = library.symbol(b"ojcad_abi_version\0")?;
             let actual = abi_version();
-            if actual != 26 {
+            if actual != 27 {
                 return Err(KernelError::IncompatibleAbi {
-                    expected: 26,
+                    expected: 27,
                     actual,
                 });
             }
@@ -290,6 +335,9 @@ impl Kernel {
                 extruded_arc_surface_vector_create: library
                     .symbol(b"ojcad_extruded_arc_surface_vector_create\0")?,
                 line_curve_create: library.symbol(b"ojcad_line_curve_create\0")?,
+                curve_offset_create: library.symbol(b"ojcad_curve_offset_create\0")?,
+                curve_fillet_create: library.symbol(b"ojcad_curve_fillet_create\0")?,
+                curve_chamfer_create: library.symbol(b"ojcad_curve_chamfer_create\0")?,
                 volume: library.symbol(b"ojcad_shape_volume_mm3\0")?,
                 is_valid: library.symbol(b"ojcad_shape_is_valid\0")?,
                 bounds: library.symbol(b"ojcad_shape_bounds_mm\0")?,
@@ -311,7 +359,7 @@ impl Kernel {
         Ok(Self { api: Arc::new(api) })
     }
 
-    /// Load the configured kernel DLL, with development and packaged-location fallbacks.
+    /// Load the configured kernel DLL/shared library, with development and packaged-location fallbacks.
     pub fn from_environment() -> Result<Self, KernelError> {
         if let Some(path) = env::var_os("OPENJEWELCAD_KERNEL_DLL") {
             return Self::load(path);
@@ -322,11 +370,22 @@ impl Kernel {
         let Some(executable_directory) = executable_directory else {
             return Err(KernelError::MissingKernelPath);
         };
-        let candidates = [
-            executable_directory.join("openjewelcad_kernel.dll"),
-            executable_directory.join("..\\..\\build\\Debug\\openjewelcad_kernel.dll"),
-            executable_directory.join("..\\..\\build\\Release\\openjewelcad_kernel.dll"),
-        ];
+
+        #[cfg(windows)]
+        let lib_names = ["openjewelcad_kernel.dll"];
+        #[cfg(target_os = "macos")]
+        let lib_names = ["libopenjewelcad_kernel.dylib"];
+        #[cfg(all(not(windows), not(target_os = "macos")))]
+        let lib_names = ["libopenjewelcad_kernel.so"];
+
+        let candidates: Vec<PathBuf> = lib_names.iter()
+            .flat_map(|name| [
+                executable_directory.join(name),
+                executable_directory.join("..").join("..").join("build").join("Debug").join(name),
+                executable_directory.join("..").join("..").join("build").join("Release").join(name),
+            ])
+            .collect();
+
         for candidate in candidates {
             if candidate.is_file() {
                 return Self::load(candidate);
@@ -995,6 +1054,93 @@ impl Kernel {
                 &mut raw,
                 &mut error,
             )
+        };
+        self.finish_shape_creation(status, raw, error)
+    }
+
+    /// Create a wire by offsetting a planar XY wire by a constant distance.
+    /// The input wire must be a closed or open planar wire in the XY plane.
+    /// Distance can be positive (outward) or negative (inward).
+    /// If both_sides is true, creates two offset wires (positive and negative distance).
+    pub fn curve_offset_mm(
+        &self,
+        points_xy_mm: &[[f64; 2]],
+        distance_mm: f64,
+        both_sides: bool,
+    ) -> Result<Shape, KernelError> {
+        let point_count =
+            u32::try_from(points_xy_mm.len()).map_err(|_| KernelError::Operation {
+                status: 1,
+                message: "curve offset contains too many points".into(),
+            })?;
+        let points = if points_xy_mm.is_empty() {
+            std::ptr::null()
+        } else {
+            points_xy_mm.as_ptr().cast::<f64>()
+        };
+        let mut raw = std::ptr::null_mut();
+        let mut error = CError::default();
+        let status = unsafe {
+            (self.api.curve_offset_create)(
+                points,
+                point_count,
+                distance_mm,
+                if both_sides { 1 } else { 0 },
+                &mut raw,
+                &mut error,
+            )
+        };
+        self.finish_shape_creation(status, raw, error)
+    }
+
+    /// Create a wire by filleting the vertices of a planar XY wire with a constant radius.
+    /// The input wire must be a closed or open planar wire in the XY plane.
+    /// Radius must be positive. Fillets are applied at all vertices.
+    pub fn curve_fillet_mm(
+        &self,
+        points_xy_mm: &[[f64; 2]],
+        radius_mm: f64,
+    ) -> Result<Shape, KernelError> {
+        let point_count =
+            u32::try_from(points_xy_mm.len()).map_err(|_| KernelError::Operation {
+                status: 1,
+                message: "curve fillet contains too many points".into(),
+            })?;
+        let points = if points_xy_mm.is_empty() {
+            std::ptr::null()
+        } else {
+            points_xy_mm.as_ptr().cast::<f64>()
+        };
+        let mut raw = std::ptr::null_mut();
+        let mut error = CError::default();
+        let status = unsafe {
+            (self.api.curve_fillet_create)(points, point_count, radius_mm, &mut raw, &mut error)
+        };
+        self.finish_shape_creation(status, raw, error)
+    }
+
+    /// Create a wire by chamfering the vertices of a planar XY wire with a constant distance.
+    /// The input wire must be a closed or open planar wire in the XY plane.
+    /// Distance must be positive. Chamfers are applied at all vertices.
+    pub fn curve_chamfer_mm(
+        &self,
+        points_xy_mm: &[[f64; 2]],
+        distance_mm: f64,
+    ) -> Result<Shape, KernelError> {
+        let point_count =
+            u32::try_from(points_xy_mm.len()).map_err(|_| KernelError::Operation {
+                status: 1,
+                message: "curve chamfer contains too many points".into(),
+            })?;
+        let points = if points_xy_mm.is_empty() {
+            std::ptr::null()
+        } else {
+            points_xy_mm.as_ptr().cast::<f64>()
+        };
+        let mut raw = std::ptr::null_mut();
+        let mut error = CError::default();
+        let status = unsafe {
+            (self.api.curve_chamfer_create)(points, point_count, distance_mm, &mut raw, &mut error)
         };
         self.finish_shape_creation(status, raw, error)
     }

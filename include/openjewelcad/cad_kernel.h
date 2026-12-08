@@ -210,6 +210,29 @@ OJCAD_API OJCAD_Status ojcad_shape_mass_properties(const OJCAD_Shape* shape,
 OJCAD_API OJCAD_Status ojcad_shape_length_mm(const OJCAD_Shape* shape,
                                               double* out_length,
                                               OJCAD_Error* out_error);
+
+/// Create a wire by offsetting a planar XY wire by a constant distance.
+/// The input wire must be a closed or open planar wire in the XY plane.
+/// Distance can be positive (outward) or negative (inward).
+/// If both_sides is non-zero, creates two offset wires (positive and negative distance).
+OJCAD_API OJCAD_Status ojcad_curve_offset_create(const double* points_xy_mm,
+    uint32_t point_count, double distance_mm, int32_t both_sides,
+    OJCAD_Shape** out_shape, OJCAD_Error* out_error);
+
+/// Create a wire by filleting the vertices of a planar XY wire with a constant radius.
+/// The input wire must be a closed or open planar wire in the XY plane.
+/// Radius must be positive. Fillets are applied at all vertices.
+OJCAD_API OJCAD_Status ojcad_curve_fillet_create(const double* points_xy_mm,
+    uint32_t point_count, double radius_mm,
+    OJCAD_Shape** out_shape, OJCAD_Error* out_error);
+
+/// Create a wire by chamfering the vertices of a planar XY wire with a constant distance.
+/// The input wire must be a closed or open planar wire in the XY plane.
+/// Distance must be positive. Chamfers are applied at all vertices.
+OJCAD_API OJCAD_Status ojcad_curve_chamfer_create(const double* points_xy_mm,
+    uint32_t point_count, double distance_mm,
+    OJCAD_Shape** out_shape, OJCAD_Error* out_error);
+
 /// Return a transformed copy of a shape. Rotations are applied X, then Y, then Z, in degrees.
 OJCAD_API OJCAD_Status ojcad_shape_transform_mm_degrees(
     const OJCAD_Shape* shape, double translate_x_mm, double translate_y_mm,

@@ -14,11 +14,26 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 const MAX_RECENT_PROJECTS: usize = 12;
-const SURFACE: Color32 = Color32::from_rgb(24, 29, 37);
-const CARD: Color32 = Color32::from_rgb(30, 36, 46);
-const EDGE: Color32 = Color32::from_rgb(54, 64, 78);
-const ACCENT: Color32 = Color32::from_rgb(71, 190, 170);
+// Matrix/Rhino theme colors
+const MATRIX_BG: Color32 = Color32::from_rgb(0, 15, 0);
+const MATRIX_PANEL: Color32 = Color32::from_rgb(0, 25, 0);
+const MATRIX_CARD: Color32 = Color32::from_rgb(0, 35, 0);
+const MATRIX_EDGE: Color32 = Color32::from_rgb(0, 60, 0);
+const MATRIX_GREEN: Color32 = Color32::from_rgb(0, 255, 70);
+const MATRIX_GREEN_DIM: Color32 = Color32::from_rgb(0, 180, 50);
+const MATRIX_GREEN_BRIGHT: Color32 = Color32::from_rgb(100, 255, 100);
+const MATRIX_TEXT: Color32 = Color32::from_rgb(180, 255, 180);
+const MATRIX_TEXT_DIM: Color32 = Color32::from_rgb(80, 200, 80);
+const MATRIX_SELECTION: Color32 = Color32::from_rgb(0, 200, 40);
+const MATRIX_WARNING: Color32 = Color32::from_rgb(255, 180, 0);
+const MATRIX_ERROR: Color32 = Color32::from_rgb(255, 60, 60);
 const MAX_SCENE_HISTORY_STEPS: usize = 48;
+
+// Backward compatibility aliases
+const SURFACE: Color32 = MATRIX_PANEL;
+const CARD: Color32 = MATRIX_CARD;
+const EDGE: Color32 = MATRIX_EDGE;
+const ACCENT: Color32 = MATRIX_GREEN;
 
 pub(super) fn launch() -> eframe::Result {
     let options = eframe::NativeOptions {
@@ -34,13 +49,30 @@ pub(super) fn launch() -> eframe::Result {
         options,
         Box::new(|creation_context| {
             let mut visuals = egui::Visuals::dark();
-            visuals.panel_fill = Color32::from_rgb(17, 21, 28);
-            visuals.window_fill = Color32::from_rgb(25, 30, 39);
-            visuals.extreme_bg_color = Color32::from_rgb(14, 18, 24);
-            visuals.selection.bg_fill = ACCENT;
-            visuals.selection.stroke = Stroke::new(1.0, Color32::from_rgb(166, 245, 224));
-            visuals.hyperlink_color = ACCENT;
+            visuals.panel_fill = MATRIX_BG;
+            visuals.window_fill = MATRIX_PANEL;
+            visuals.extreme_bg_color = MATRIX_BG;
+            visuals.selection.bg_fill = MATRIX_SELECTION;
+            visuals.selection.stroke = Stroke::new(1.0, MATRIX_GREEN_BRIGHT);
+            visuals.hyperlink_color = MATRIX_GREEN;
+            visuals.widgets.noninteractive.bg_fill = MATRIX_CARD;
+            visuals.widgets.inactive.bg_fill = MATRIX_CARD;
+            visuals.widgets.hovered.bg_fill = Color32::from_rgb(0, 50, 0);
+            visuals.widgets.active.bg_fill = Color32::from_rgb(0, 70, 0);
+            visuals.widgets.open.bg_fill = MATRIX_PANEL;
+            visuals.override_text_color = Some(MATRIX_TEXT);
+            visuals.warn_fg_color = MATRIX_WARNING;
+            visuals.error_fg_color = MATRIX_ERROR;
             creation_context.egui_ctx.set_visuals(visuals);
+
+            // Set monospace font for that terminal/matrix feel
+            // Use "Hack" which is egui's built-in monospace font
+            let mut fonts = egui::FontDefinitions::default();
+            fonts.families.get_mut(&egui::FontFamily::Proportional).map(|v| {
+                v.insert(0, "Hack".to_owned());
+            });
+            creation_context.egui_ctx.set_fonts(fonts);
+
             Ok(Box::new(CadApp::new()))
         }),
     )
@@ -70,10 +102,16 @@ enum ViewportLayout {
 #[derive(Clone, Copy)]
 struct ViewportCameraState {
     preset: ViewPreset,
+    // Current (interpolated) values
     yaw: f32,
     elevation: f32,
     zoom: f32,
     pan: Vec2,
+    // Target values for smooth interpolation
+    target_yaw: f32,
+    target_elevation: f32,
+    target_zoom: f32,
+    target_pan: Vec2,
 }
 
 impl ViewportCameraState {
@@ -90,7 +128,38 @@ impl ViewportCameraState {
             elevation,
             zoom: 1.0,
             pan: Vec2::ZERO,
+            target_yaw: yaw,
+            target_elevation: elevation,
+            target_zoom: 1.0,
+            target_pan: Vec2::ZERO,
         }
+    }
+    fn snap_to_target(&mut self) {
+        self.yaw = self.target_yaw;
+        self.elevation = self.target_elevation;
+        self.zoom = self.target_zoom;
+        self.pan = self.target_pan;
+    }
+    fn lerp_towards_target(&mut self, speed: f32, dt: f32) {
+        let t = 1.0 - (-dt * speed).exp();
+        self.yaw += (self.target_yaw - self.yaw) * t;
+        self.elevation += (self.target_elevation - self.elevation) * t;
+        self.zoom += (self.target_zoom - self.zoom) * t;
+        self.pan += (self.target_pan - self.pan) * t;
+    }
+    fn orbit_target(&mut self, delta_yaw: f32, delta_elevation: f32) {
+        // Only allow orbit in perspective/custom views (Rhino behavior)
+        if matches!(self.preset, ViewPreset::Isometric | ViewPreset::Custom) {
+            self.target_yaw += delta_yaw;
+            self.target_elevation = (self.target_elevation + delta_elevation).clamp(-1.55, 1.55);
+            self.preset = ViewPreset::Custom;
+        }
+    }
+    fn pan_target(&mut self, delta: Vec2) {
+        self.target_pan += delta;
+    }
+    fn zoom_target(&mut self, factor: f32) {
+        self.target_zoom = (self.target_zoom * factor).clamp(0.25, 4.0);
     }
 }
 
@@ -262,6 +331,16 @@ enum SnapKind {
     None,
     Grid,
     CurveVertex,
+    CurveMidpoint,
+    CurveCenter,
+    CurveEdge,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ObjectSnapSettings {
+    endpoint: bool,
+    midpoint: bool,
+    center: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -606,8 +685,11 @@ struct CadApp {
     active_view: usize,
     wireframe: bool,
     grid_snap_enabled: bool,
-    curve_snap_enabled: bool,
+    object_snaps: ObjectSnapSettings,
     grid_snap_spacing_mm: f64,
+    tessellation_linear_deflection_mm: f64,
+    tessellation_angular_deflection_rad: f64,
+    navigation_smooth_speed: f32,
     command_line: String,
     command_palette_open: bool,
     palette_focus_pending: bool,
@@ -711,8 +793,11 @@ impl CadApp {
             active_view: 3,
             wireframe: false,
             grid_snap_enabled: false,
-            curve_snap_enabled: false,
+            object_snaps: ObjectSnapSettings::default(),
             grid_snap_spacing_mm: 1.0,
+            tessellation_linear_deflection_mm: 0.05,
+            tessellation_angular_deflection_rad: 0.35,
+            navigation_smooth_speed: 12.0,
             command_line: String::new(),
             command_palette_open: false,
             palette_focus_pending: false,
@@ -1778,7 +1863,11 @@ impl CadApp {
             return;
         }
         let result = self.current_model().and_then(|model| {
-            build_scene_item(SceneObjectData::in_layer(0, model, self.active_layer_id))
+            build_scene_item(
+                SceneObjectData::in_layer(0, model, self.active_layer_id),
+                self.tessellation_linear_deflection_mm,
+                self.tessellation_angular_deflection_rad,
+            )
         });
 
         match result {
@@ -2643,7 +2732,7 @@ impl CadApp {
             &self.scene_objects,
             &movable_ids,
             self.grid_snap_enabled,
-            self.curve_snap_enabled,
+            self.object_snaps,
             self.grid_snap_spacing_mm,
             constrained_axes,
         );
@@ -2652,6 +2741,9 @@ impl CadApp {
             SnapKind::None => "Moving selection.".to_owned(),
             SnapKind::Grid => "Move snapped to the construction grid.".to_owned(),
             SnapKind::CurveVertex => "Move snapped to a curve vertex.".to_owned(),
+            SnapKind::CurveMidpoint => "Move snapped to a curve midpoint.".to_owned(),
+            SnapKind::CurveCenter => "Move snapped to a curve center.".to_owned(),
+            SnapKind::CurveEdge => "Move snapped to a curve edge.".to_owned(),
         };
         self.set_status(status, false);
     }
@@ -2706,7 +2798,7 @@ impl CadApp {
                 name: before.name,
                 group_id: before.group_id,
             };
-            let replacement = build_scene_item(after)?;
+            let replacement = build_scene_item(after, self.tessellation_linear_deflection_mm, self.tessellation_angular_deflection_rad)?;
             staged.push((index, before, after, replacement));
         }
         let changes = staged
@@ -2916,6 +3008,12 @@ impl CadApp {
 
 impl eframe::App for CadApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // Smooth camera interpolation
+        let dt = ui.ctx().input(|input| input.unstable_dt).max(1.0 / 120.0);
+        for viewport in &mut self.viewports {
+            viewport.lerp_towards_target(self.navigation_smooth_speed, dt);
+        }
+
         let history_shortcut = ui.input(|input| {
             if !input.modifiers.command {
                 None
@@ -2962,6 +3060,20 @@ impl eframe::App for CadApp {
         {
             if self.selection_drag.take().is_some() {
                 self.set_status("Selection cancelled.", false);
+            } else if self.curve_draft.is_some() {
+                self.curve_draft = None;
+                self.interaction_mode = InteractionMode::Select;
+                self.clear_scene_selection();
+                self.set_status("Command cancelled.", false);
+            } else if self.interaction_mode == InteractionMode::Copy {
+                self.finish_interactive_copy();
+            } else if self.gumball_transform_drag.is_some() {
+                self.cancel_gumball_transform();
+            } else {
+                // Rhino: Escape clears selection and returns to select mode
+                self.interaction_mode = InteractionMode::Select;
+                self.clear_scene_selection();
+                self.set_status("Ready.", false);
             }
         }
         if self.page == AppPage::Editor
@@ -2974,7 +3086,7 @@ impl eframe::App for CadApp {
         ui.painter().rect_filled(
             ui.max_rect(),
             egui::CornerRadius::ZERO,
-            Color32::from_rgb(17, 21, 28),
+            MATRIX_BG,
         );
         ui.vertical(|ui| {
             if self.page == AppPage::ProjectManager {
@@ -3454,7 +3566,291 @@ impl CadApp {
                 if ui.button("Fit model").clicked() {
                     self.fit_viewports();
                 }
+
+                // Tool options (Rhino-style command options)
+                ui.add_space(8.0);
+                self.show_tool_options(ui);
             });
+    }
+
+    fn show_tool_options(&mut self, ui: &mut egui::Ui) {
+        let is_active = self.interaction_mode == InteractionMode::Place || self.curve_draft.is_some();
+        let kind = self.kind;
+        egui::CollapsingHeader::new(
+            egui::RichText::new(format!("{} Options", if is_active { "⌄" } else { "►" })).color(ACCENT),
+        )
+        .default_open(is_active)
+        .show(ui, |ui| {
+            ui.label(
+                egui::RichText::new(kind.display_name())
+                    .strong()
+                    .color(MATRIX_TEXT),
+            );
+            ui.add_space(4.0);
+
+            match kind {
+                PrimitiveKind::Box => {
+                    ui.horizontal(|ui| {
+                        ui.label("X:");
+                        ui.add(egui::DragValue::new(&mut self.parameters_mm[0]).speed(0.1).suffix(" mm").range(0.01..=10000.0));
+                        ui.label("Y:");
+                        ui.add(egui::DragValue::new(&mut self.parameters_mm[1]).speed(0.1).suffix(" mm").range(0.01..=10000.0));
+                        ui.label("Z:");
+                        ui.add(egui::DragValue::new(&mut self.parameters_mm[2]).speed(0.1).suffix(" mm").range(0.01..=10000.0));
+                    });
+                }
+                PrimitiveKind::Cylinder => {
+                    ui.horizontal(|ui| {
+                        ui.label("Radius:");
+                        ui.add(egui::DragValue::new(&mut self.parameters_mm[0]).speed(0.1).suffix(" mm").range(0.01..=10000.0));
+                        ui.label("Height:");
+                        ui.add(egui::DragValue::new(&mut self.parameters_mm[1]).speed(0.1).suffix(" mm").range(0.01..=10000.0));
+                    });
+                }
+                PrimitiveKind::Sphere => {
+                    ui.horizontal(|ui| {
+                        ui.label("Radius:");
+                        ui.add(egui::DragValue::new(&mut self.parameters_mm[0]).speed(0.1).suffix(" mm").range(0.01..=10000.0));
+                    });
+                }
+                PrimitiveKind::Torus => {
+                    ui.horizontal(|ui| {
+                        ui.label("Major R:");
+                        ui.add(egui::DragValue::new(&mut self.parameters_mm[0]).speed(0.1).suffix(" mm").range(0.01..=10000.0));
+                        ui.label("Minor r:");
+                        ui.add(egui::DragValue::new(&mut self.parameters_mm[1]).speed(0.1).suffix(" mm").range(0.01..=10000.0));
+                    });
+                }
+                PrimitiveKind::Pipe => {
+                    ui.horizontal(|ui| {
+                        ui.label("Outer R:");
+                        ui.add(egui::DragValue::new(&mut self.parameters_mm[0]).speed(0.1).suffix(" mm").range(0.01..=10000.0));
+                        ui.label("Inner r:");
+                        ui.add(egui::DragValue::new(&mut self.parameters_mm[1]).speed(0.1).suffix(" mm").range(0.0..=9999.0));
+                        ui.label("Height:");
+                        ui.add(egui::DragValue::new(&mut self.parameters_mm[2]).speed(0.1).suffix(" mm").range(0.01..=10000.0));
+                    });
+                }
+                PrimitiveKind::Cone => {
+                    ui.horizontal(|ui| {
+                        ui.label("Base R:");
+                        ui.add(egui::DragValue::new(&mut self.parameters_mm[0]).speed(0.1).suffix(" mm").range(0.01..=10000.0));
+                        ui.label("Height:");
+                        ui.add(egui::DragValue::new(&mut self.parameters_mm[1]).speed(0.1).suffix(" mm").range(0.01..=10000.0));
+                    });
+                }
+                PrimitiveKind::TruncatedCone => {
+                    ui.horizontal(|ui| {
+                        ui.label("Bottom R:");
+                        ui.add(egui::DragValue::new(&mut self.parameters_mm[0]).speed(0.1).suffix(" mm").range(0.01..=10000.0));
+                        ui.label("Top r:");
+                        ui.add(egui::DragValue::new(&mut self.parameters_mm[1]).speed(0.1).suffix(" mm").range(0.01..=10000.0));
+                        ui.label("Height:");
+                        ui.add(egui::DragValue::new(&mut self.parameters_mm[2]).speed(0.1).suffix(" mm").range(0.01..=10000.0));
+                    });
+                }
+                PrimitiveKind::Ellipsoid => {
+                    ui.horizontal(|ui| {
+                        ui.label("Rx:");
+                        ui.add(egui::DragValue::new(&mut self.parameters_mm[0]).speed(0.1).suffix(" mm").range(0.01..=10000.0));
+                        ui.label("Ry:");
+                        ui.add(egui::DragValue::new(&mut self.parameters_mm[1]).speed(0.1).suffix(" mm").range(0.01..=10000.0));
+                        ui.label("Rz:");
+                        ui.add(egui::DragValue::new(&mut self.parameters_mm[2]).speed(0.1).suffix(" mm").range(0.01..=10000.0));
+                    });
+                }
+                PrimitiveKind::RingBand => {
+                    ui.horizontal(|ui| {
+                        ui.label("ID:");
+                        ui.add(egui::DragValue::new(&mut self.parameters_mm[0]).speed(0.1).suffix(" mm").range(1.0..=500.0));
+                        ui.label("Wall:");
+                        ui.add(egui::DragValue::new(&mut self.parameters_mm[1]).speed(0.1).suffix(" mm").range(0.1..=50.0));
+                        ui.label("Width:");
+                        ui.add(egui::DragValue::new(&mut self.parameters_mm[2]).speed(0.1).suffix(" mm").range(0.5..=100.0));
+                    });
+                }
+                PrimitiveKind::RoundBrilliant => {
+                    ui.horizontal(|ui| {
+                        ui.label("Girdle:");
+                        ui.add(egui::DragValue::new(&mut self.parameters_mm[0]).speed(0.1).suffix(" mm").range(0.5..=100.0));
+                        ui.label("Height:");
+                        ui.add(egui::DragValue::new(&mut self.parameters_mm[1]).speed(0.1).suffix(" mm").range(0.5..=100.0));
+                        ui.label("Table:");
+                        ui.add(egui::DragValue::new(&mut self.parameters_mm[2]).speed(0.1).suffix(" mm").range(0.1..=99.0));
+                    });
+                }
+                PrimitiveKind::LineCurve => {
+                    ui.label("Click start point, then end point.");
+                    ui.add_space(2.0);
+                    ui.label("Shift = constrain to axes");
+                }
+                PrimitiveKind::PolylineCurve => {
+                    ui.label("Click vertices. Double-click or Enter to close.");
+                    ui.add_space(2.0);
+                    ui.label("Ctrl+Z = undo last point");
+                }
+                PrimitiveKind::OpenPolylineCurve => {
+                    ui.label("Click vertices. Double-click or Finish to end.");
+                    ui.add_space(2.0);
+                    ui.label("Ctrl+Z = undo last point");
+                }
+                PrimitiveKind::BezierCurve => {
+                    ui.label("Click 4 control points: start, cp1, cp2, end");
+                    ui.add_space(2.0);
+                }
+                PrimitiveKind::ArcCurve => {
+                    ui.label("Click center, start, then CCW endpoint");
+                }
+                PrimitiveKind::CircleCurve => {
+                    ui.label("Click center, then circumference point");
+                }
+                PrimitiveKind::EllipseCurve => {
+                    ui.label("Click center, major axis end, then minor axis end");
+                }
+                PrimitiveKind::PlanarSurface => {
+                    ui.label("Requires a closed curve in scene.");
+                }
+                PrimitiveKind::LineSurface => {
+                    ui.horizontal(|ui| {
+                        ui.label("Distance:");
+                        ui.add(egui::DragValue::new(&mut self.parameters_mm[0]).speed(0.1).suffix(" mm").range(0.01..=10000.0));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Dir X:");
+                        ui.add(egui::DragValue::new(&mut self.transform.translation_mm[0]).speed(0.1).range(-1.0..=1.0));
+                        ui.label("Y:");
+                        ui.add(egui::DragValue::new(&mut self.transform.translation_mm[1]).speed(0.1).range(-1.0..=1.0));
+                        ui.label("Z:");
+                        ui.add(egui::DragValue::new(&mut self.transform.translation_mm[2]).speed(0.1).range(-1.0..=1.0));
+                    });
+                }
+                PrimitiveKind::OpenPolylineSurface => {
+                    ui.horizontal(|ui| {
+                        ui.label("Distance:");
+                        ui.add(egui::DragValue::new(&mut self.parameters_mm[0]).speed(0.1).suffix(" mm").range(0.01..=10000.0));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Dir X:");
+                        ui.add(egui::DragValue::new(&mut self.transform.translation_mm[0]).speed(0.1).range(-1.0..=1.0));
+                        ui.label("Y:");
+                        ui.add(egui::DragValue::new(&mut self.transform.translation_mm[1]).speed(0.1).range(-1.0..=1.0));
+                        ui.label("Z:");
+                        ui.add(egui::DragValue::new(&mut self.transform.translation_mm[2]).speed(0.1).range(-1.0..=1.0));
+                    });
+                }
+                PrimitiveKind::BezierSurface => {
+                    ui.horizontal(|ui| {
+                        ui.label("Distance:");
+                        ui.add(egui::DragValue::new(&mut self.parameters_mm[0]).speed(0.1).suffix(" mm").range(0.01..=10000.0));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Dir X:");
+                        ui.add(egui::DragValue::new(&mut self.transform.translation_mm[0]).speed(0.1).range(-1.0..=1.0));
+                        ui.label("Y:");
+                        ui.add(egui::DragValue::new(&mut self.transform.translation_mm[1]).speed(0.1).range(-1.0..=1.0));
+                        ui.label("Z:");
+                        ui.add(egui::DragValue::new(&mut self.transform.translation_mm[2]).speed(0.1).range(-1.0..=1.0));
+                    });
+                }
+                PrimitiveKind::ArcSurface => {
+                    ui.horizontal(|ui| {
+                        ui.label("Distance:");
+                        ui.add(egui::DragValue::new(&mut self.parameters_mm[0]).speed(0.1).suffix(" mm").range(0.01..=10000.0));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Dir X:");
+                        ui.add(egui::DragValue::new(&mut self.transform.translation_mm[0]).speed(0.1).range(-1.0..=1.0));
+                        ui.label("Y:");
+                        ui.add(egui::DragValue::new(&mut self.transform.translation_mm[1]).speed(0.1).range(-1.0..=1.0));
+                        ui.label("Z:");
+                        ui.add(egui::DragValue::new(&mut self.transform.translation_mm[2]).speed(0.1).range(-1.0..=1.0));
+                    });
+                }
+                PrimitiveKind::ExtrudedCircle => {
+                    ui.horizontal(|ui| {
+                        ui.label("Height:");
+                        ui.add(egui::DragValue::new(&mut self.parameters_mm[0]).speed(0.1).suffix(" mm").range(0.01..=10000.0));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Dir X:");
+                        ui.add(egui::DragValue::new(&mut self.transform.translation_mm[0]).speed(0.1).range(-1.0..=1.0));
+                        ui.label("Y:");
+                        ui.add(egui::DragValue::new(&mut self.transform.translation_mm[1]).speed(0.1).range(-1.0..=1.0));
+                        ui.label("Z:");
+                        ui.add(egui::DragValue::new(&mut self.transform.translation_mm[2]).speed(0.1).range(-1.0..=1.0));
+                    });
+                }
+                PrimitiveKind::ExtrudedEllipse => {
+                    ui.horizontal(|ui| {
+                        ui.label("Height:");
+                        ui.add(egui::DragValue::new(&mut self.parameters_mm[0]).speed(0.1).suffix(" mm").range(0.01..=10000.0));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Dir X:");
+                        ui.add(egui::DragValue::new(&mut self.transform.translation_mm[0]).speed(0.1).range(-1.0..=1.0));
+                        ui.label("Y:");
+                        ui.add(egui::DragValue::new(&mut self.transform.translation_mm[1]).speed(0.1).range(-1.0..=1.0));
+                        ui.label("Z:");
+                        ui.add(egui::DragValue::new(&mut self.transform.translation_mm[2]).speed(0.1).range(-1.0..=1.0));
+                    });
+                }
+                PrimitiveKind::PlanarCircleSurface => {
+                    ui.label("Requires a circle curve in scene.");
+                }
+                PrimitiveKind::PlanarEllipseSurface => {
+                    ui.label("Requires an ellipse curve in scene.");
+                }
+                PrimitiveKind::RevolvedSurface => {
+                    ui.horizontal(|ui| {
+                        ui.label("Angle:");
+                        ui.add(egui::DragValue::new(&mut self.revolution_angle_deg).speed(1.0).suffix("°").range(1.0..=360.0));
+                    });
+                    ui.label("Requires open curve/profile in scene.");
+                }
+                PrimitiveKind::RevolvedBezierSurface => {
+                    ui.horizontal(|ui| {
+                        ui.label("Angle:");
+                        ui.add(egui::DragValue::new(&mut self.revolution_angle_deg).speed(1.0).suffix("°").range(1.0..=360.0));
+                    });
+                    ui.label("Requires Bezier curve in scene.");
+                }
+                PrimitiveKind::ExtrudedPolygon => {
+                    ui.horizontal(|ui| {
+                        ui.label("Height:");
+                        ui.add(egui::DragValue::new(&mut self.parameters_mm[0]).speed(0.1).suffix(" mm").range(0.01..=10000.0));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Dir X:");
+                        ui.add(egui::DragValue::new(&mut self.transform.translation_mm[0]).speed(0.1).range(-1.0..=1.0));
+                        ui.label("Y:");
+                        ui.add(egui::DragValue::new(&mut self.transform.translation_mm[1]).speed(0.1).range(-1.0..=1.0));
+                        ui.label("Z:");
+                        ui.add(egui::DragValue::new(&mut self.transform.translation_mm[2]).speed(0.1).range(-1.0..=1.0));
+                    });
+                }
+                _ => {
+                    ui.label("Select this tool to see options.");
+                }
+            }
+
+            // Snapping shortcuts reminder
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Snaps:").small().color(MATRIX_TEXT_DIM));
+            });
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("F3").small().strong().color(MATRIX_GREEN)).on_hover_text("Endpoint");
+                ui.label(egui::RichText::new("Endpoint").small().color(MATRIX_TEXT_DIM));
+                ui.label(egui::RichText::new("F4").small().strong().color(MATRIX_GREEN)).on_hover_text("Midpoint / Edge");
+                ui.label(egui::RichText::new("Mid/Edge").small().color(MATRIX_TEXT_DIM));
+                ui.label(egui::RichText::new("F5").small().strong().color(MATRIX_GREEN)).on_hover_text("Center");
+                ui.label(egui::RichText::new("Center").small().color(MATRIX_TEXT_DIM));
+                ui.label(egui::RichText::new("F9").small().strong().color(MATRIX_GREEN)).on_hover_text("Grid");
+                ui.label(egui::RichText::new("Grid").small().color(MATRIX_TEXT_DIM));
+            });
+        });
     }
 
     fn show_properties(&mut self, ui: &mut egui::Ui, panel_width: f32, panel_height: f32) {
@@ -4612,9 +5008,9 @@ impl CadApp {
                                     "OCCT validity: invalid"
                                 })
                                 .color(if analysis.valid {
-                                    Color32::from_rgb(133, 206, 179)
+                                    MATRIX_GREEN
                                 } else {
-                                    Color32::from_rgb(234, 129, 111)
+                                    MATRIX_ERROR
                                 }),
                             );
                             match self.kind {
@@ -5016,14 +5412,22 @@ impl CadApp {
     }
 
     fn show_preview(&mut self, ui: &mut egui::Ui) {
-        let (toggle_curve_snap, toggle_grid_snap) = ui.input(|input| {
+        let (toggle_endpoint_snap, toggle_midpoint_snap, toggle_center_snap, toggle_grid_snap) = ui.input(|input| {
             (
                 input.key_pressed(egui::Key::F3),
+                input.key_pressed(egui::Key::F4),
+                input.key_pressed(egui::Key::F5),
                 input.key_pressed(egui::Key::F9),
             )
         });
-        if toggle_curve_snap {
-            self.curve_snap_enabled = !self.curve_snap_enabled;
+        if toggle_endpoint_snap {
+            self.object_snaps.endpoint = !self.object_snaps.endpoint;
+        }
+        if toggle_midpoint_snap {
+            self.object_snaps.midpoint = !self.object_snaps.midpoint;
+        }
+        if toggle_center_snap {
+            self.object_snaps.center = !self.object_snaps.center;
         }
         if toggle_grid_snap {
             self.grid_snap_enabled = !self.grid_snap_enabled;
@@ -5199,12 +5603,23 @@ impl CadApp {
             {
                 self.grid_snap_enabled = !self.grid_snap_enabled;
             }
-            if ui
-                .selectable_label(self.curve_snap_enabled, "Curve vertex")
-                .on_hover_text("Snap placements and viewport moves to curve endpoints and polyline vertices (F3)")
+            if ui.selectable_label(self.object_snaps.endpoint, "End")
+                .on_hover_text("Snap placements and moves to curve endpoints and polyline vertices (F3)")
                 .clicked()
             {
-                self.curve_snap_enabled = !self.curve_snap_enabled;
+                self.object_snaps.endpoint = !self.object_snaps.endpoint;
+            }
+            if ui.selectable_label(self.object_snaps.midpoint, "Mid")
+                .on_hover_text("Snap placements and moves to line, polyline, arc, and Bezier midpoints (F4)")
+                .clicked()
+            {
+                self.object_snaps.midpoint = !self.object_snaps.midpoint;
+            }
+            if ui.selectable_label(self.object_snaps.center, "Cen")
+                .on_hover_text("Snap placements and moves to circle, ellipse, and arc centers (F5)")
+                .clicked()
+            {
+                self.object_snaps.center = !self.object_snaps.center;
             }
             if self.grid_snap_enabled {
                 ui.add(
@@ -5233,6 +5648,31 @@ impl CadApp {
             }
         });
         ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Tessellation").small().color(Color32::GRAY));
+            ui.add(
+                egui::DragValue::new(&mut self.tessellation_linear_deflection_mm)
+                    .speed(0.01)
+                    .range(0.001..=1.0)
+                    .suffix(" mm linear"),
+            );
+            ui.add(
+                egui::DragValue::new(&mut self.tessellation_angular_deflection_rad)
+                    .speed(0.01)
+                    .range(0.01..=1.5)
+                    .suffix(" rad angular"),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Navigation").small().color(Color32::GRAY));
+            ui.add(
+                egui::DragValue::new(&mut self.navigation_smooth_speed)
+                    .speed(0.5)
+                    .range(1.0..=60.0)
+                    .suffix(" speed"),
+            );
+        });
+        ui.add_space(6.0);
         if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
             if self.interaction_mode == InteractionMode::Copy {
                 self.finish_interactive_copy();
@@ -5240,20 +5680,13 @@ impl CadApp {
                 self.curve_draft = None;
                 self.interaction_mode = InteractionMode::Select;
                 self.clear_scene_selection();
-                self.set_status(
-                    "Curve draft cancelled · select an object or choose a tool.",
-                    false,
-                );
+                self.set_status("Command cancelled.", false);
             } else {
                 self.cancel_gumball_transform();
                 self.selection_drag = None;
                 self.interaction_mode = InteractionMode::Select;
                 self.clear_scene_selection();
-                self.dragging_object_id = None;
-                self.set_status(
-                    "Select mode · choose an object or drag empty space to navigate.",
-                    false,
-                );
+                self.set_status("Ready.", false);
             }
         }
         self.show_viewport_layout(ui);
@@ -5444,9 +5877,11 @@ impl CadApp {
             let motion = response.drag_motion();
             if response.dragged_by(egui::PointerButton::Middle) {
                 let state = &mut self.viewports[index];
-                state.pan += motion;
-                state.pan.x = state.pan.x.clamp(-rect.width() * 0.4, rect.width() * 0.4);
-                state.pan.y = state.pan.y.clamp(-rect.height() * 0.4, rect.height() * 0.4);
+                let rect_width = rect.width();
+                let rect_height = rect.height();
+                state.pan_target(motion);
+                state.target_pan.x = state.target_pan.x.clamp(-rect_width * 0.4, rect_width * 0.4);
+                state.target_pan.y = state.target_pan.y.clamp(-rect_height * 0.4, rect_height * 0.4);
             } else if response.dragged_by(egui::PointerButton::Primary)
                 && self.interaction_mode == InteractionMode::Select
                 && self.dragging_gumball_handle.is_some()
@@ -5504,9 +5939,18 @@ impl CadApp {
                 // Apply the selection only when the drag ends.
             } else if response.dragged_by(egui::PointerButton::Secondary) {
                 let state = &mut self.viewports[index];
-                state.yaw += motion.x * 0.012;
-                state.elevation = (state.elevation + motion.y * 0.010).clamp(-1.55, 1.55);
-                state.preset = ViewPreset::Custom;
+                let is_ortho = matches!(state.preset, ViewPreset::Top | ViewPreset::Front | ViewPreset::Right);
+                let modifiers = ui.input(|i| i.modifiers);
+                if modifiers.ctrl {
+                    // Ctrl+Right = zoom (Rhino behavior)
+                    state.zoom_target((motion.y * -0.01).exp());
+                } else if modifiers.shift || is_ortho {
+                    // Shift+Right = pan in all views; Right-click in ortho = pan (Rhino behavior)
+                    state.pan_target(motion);
+                } else {
+                    // Right-click in perspective = orbit (Rhino behavior)
+                    state.orbit_target(motion.x * 0.012, motion.y * 0.010);
+                }
                 self.active_view = index;
             }
         }
@@ -5550,7 +5994,7 @@ impl CadApp {
                             camera,
                             &self.scene_objects,
                             self.grid_snap_enabled,
-                            self.curve_snap_enabled,
+                            self.object_snaps,
                             self.grid_snap_spacing_mm,
                         ) {
                             self.handle_tool_viewport_click(snapped.position_mm, camera, index);
@@ -5567,7 +6011,7 @@ impl CadApp {
                             camera,
                             &self.scene_objects,
                             self.grid_snap_enabled,
-                            self.curve_snap_enabled,
+                            self.object_snaps,
                             self.grid_snap_spacing_mm,
                         ) {
                             self.handle_copy_viewport_click(snapped.position_mm);
@@ -5606,8 +6050,7 @@ impl CadApp {
         if response.hovered() {
             let scroll = ui.input(|input| input.smooth_scroll_delta.y);
             if scroll.abs() > f32::EPSILON {
-                self.viewports[index].zoom =
-                    (self.viewports[index].zoom * (scroll * 0.0015).exp()).clamp(0.4, 1.6);
+                self.viewports[index].zoom_target((scroll * 0.0015).exp());
             }
         }
         let hover_position = if response.hovered()
@@ -5625,7 +6068,7 @@ impl CadApp {
                     camera,
                     &self.scene_objects,
                     self.grid_snap_enabled,
-                    self.curve_snap_enabled,
+                    self.object_snaps,
                     self.grid_snap_spacing_mm,
                 )
             })
@@ -5732,9 +6175,9 @@ impl CadApp {
 
     fn show_status_bar(&self, ui: &mut egui::Ui) {
         let color = if self.status_is_error {
-            Color32::from_rgb(234, 129, 111)
+            MATRIX_ERROR
         } else {
-            Color32::from_rgb(133, 206, 179)
+            MATRIX_GREEN
         };
         egui::Frame::new()
             .fill(SURFACE)
@@ -6093,8 +6536,15 @@ impl CadApp {
         self.active_view = index;
         let state = &mut self.viewports[index];
         state.preset = preset;
+        state.target_yaw = yaw;
+        state.target_elevation = elevation;
+        // Snap immediately to new view (Rhino behavior - view preset buttons reset view)
         state.yaw = yaw;
         state.elevation = elevation;
+        state.zoom = 1.0;
+        state.pan = Vec2::ZERO;
+        state.target_zoom = 1.0;
+        state.target_pan = Vec2::ZERO;
     }
 
     fn view_preset_label(&self) -> &'static str {
@@ -6103,8 +6553,8 @@ impl CadApp {
 
     fn fit_viewports(&mut self) {
         for state in &mut self.viewports {
-            state.zoom = 1.0;
-            state.pan = Vec2::ZERO;
+            state.target_zoom = 1.0;
+            state.target_pan = Vec2::ZERO;
         }
     }
 }
@@ -6625,17 +7075,12 @@ fn snapped_placement_point(
     camera: SceneCamera,
     objects: &[SceneItem],
     grid_snap_enabled: bool,
-    curve_snap_enabled: bool,
+    object_snaps: ObjectSnapSettings,
     grid_spacing_mm: f64,
 ) -> Option<SnappedPoint> {
     let placement = camera.placement_point(pointer)?;
-    if curve_snap_enabled {
-        if let Some(position_mm) = nearest_curve_vertex(pointer, camera, objects, 12.0, None) {
-            return Some(SnappedPoint {
-                position_mm,
-                kind: SnapKind::CurveVertex,
-            });
-        }
+    if let Some(snapped) = nearest_object_snap(pointer, camera, objects, 12.0, None, object_snaps) {
+        return Some(snapped);
     }
     if grid_snap_enabled {
         return Some(SnappedPoint {
@@ -6649,16 +7094,16 @@ fn snapped_placement_point(
     })
 }
 
-fn nearest_curve_vertex(
+fn nearest_object_snap(
     pointer: Pos2,
     camera: SceneCamera,
     objects: &[SceneItem],
     tolerance_px: f32,
     excluded_ids: Option<&BTreeSet<u64>>,
-) -> Option<[f64; 3]> {
-    let mut nearest = None;
-    let mut nearest_distance = tolerance_px;
-    let mut nearest_depth = f32::NEG_INFINITY;
+    settings: ObjectSnapSettings,
+) -> Option<SnappedPoint> {
+    let mut nearest: Option<(f32, f32, [f32; 3], SnapKind)> = None;
+
     for item in objects {
         if !item.is_selectable() {
             continue;
@@ -6682,19 +7127,113 @@ fn nearest_curve_vertex(
             PrimitiveKind::PolylineCurve => item.mesh.vertices.clone(),
             _ => continue,
         };
-        for vertex in vertices {
-            let projected = camera.project(vertex);
-            let distance = pointer.distance(projected.position);
-            if distance < nearest_distance
-                || (distance == nearest_distance && projected.depth > nearest_depth)
-            {
-                nearest = Some(vertex.map(f64::from));
-                nearest_distance = distance;
-                nearest_depth = projected.depth;
+        // Endpoint snapping
+        if settings.endpoint {
+            for vertex in &vertices {
+                let projected = camera.project(*vertex);
+                let distance = pointer.distance(projected.position);
+                if distance <= tolerance_px {
+                    let is_better = nearest.is_none_or(|(best_distance, best_depth, _, _)| {
+                        distance < best_distance
+                            || (distance == best_distance && projected.depth > best_depth)
+                    });
+                    if is_better {
+                        nearest = Some((distance, projected.depth, *vertex, SnapKind::CurveVertex));
+                    }
+                }
+            }
+        }
+        // Midpoint snapping for lines, polylines, arcs, Bezier
+        if settings.midpoint && matches!(kind, PrimitiveKind::LineCurve | PrimitiveKind::OpenPolylineCurve | PrimitiveKind::ArcCurve | PrimitiveKind::BezierCurve) {
+            let segments = if kind == PrimitiveKind::LineCurve || kind == PrimitiveKind::ArcCurve {
+                1
+            } else {
+                vertices.len().saturating_sub(1)
+            };
+            for i in 0..segments {
+                let v0 = vertices[i];
+                let v1 = vertices[i + 1];
+                let mid = [(v0[0] + v1[0]) * 0.5, (v0[1] + v1[1]) * 0.5, (v0[2] + v1[2]) * 0.5];
+                let projected = camera.project(mid);
+                let distance = pointer.distance(projected.position);
+                if distance <= tolerance_px {
+                    let is_better = nearest.is_none_or(|(best_distance, best_depth, _, _)| {
+                        distance < best_distance
+                            || (distance == best_distance && projected.depth > best_depth)
+                    });
+                    if is_better {
+                        nearest = Some((distance, projected.depth, mid, SnapKind::CurveMidpoint));
+                    }
+                }
+            }
+        }
+        // Center snapping for circles, ellipses, arcs
+        if settings.center && matches!(kind, PrimitiveKind::CircleCurve | PrimitiveKind::EllipseCurve | PrimitiveKind::ArcCurve) {
+            if let Some(center) = item.mesh.vertices.first().copied() {
+                let projected = camera.project(center);
+                let distance = pointer.distance(projected.position);
+                if distance <= tolerance_px {
+                    let is_better = nearest.is_none_or(|(best_distance, best_depth, _, _)| {
+                        distance < best_distance
+                            || (distance == best_distance && projected.depth > best_depth)
+                    });
+                    if is_better {
+                        nearest = Some((distance, projected.depth, center, SnapKind::CurveCenter));
+                    }
+                }
+            }
+        }
+        // Edge snapping - find nearest point on any edge
+        if settings.midpoint { // Reuse midpoint setting for edge snapping
+            for face in &item.mesh.faces {
+                if face.indices.len() < 3 {
+                    continue;
+                }
+                let indices = &face.indices;
+                for i in 0..indices.len() {
+                    let i0 = indices[i];
+                    let i1 = indices[(i + 1) % indices.len()];
+                    if i0 >= item.mesh.vertices.len() || i1 >= item.mesh.vertices.len() {
+                        continue;
+                    }
+                    let v0 = item.mesh.vertices[i0];
+                    let v1 = item.mesh.vertices[i1];
+                    let p0 = camera.project(v0).position;
+                    let p1 = camera.project(v1).position;
+                    // Find closest point on segment to pointer
+                    let seg = p1 - p0;
+                    let seg_len2 = seg.length_sq();
+                    if seg_len2 < 1e-6 {
+                        continue;
+                    }
+                    let t = ((pointer - p0).dot(seg) / seg_len2).clamp(0.0, 1.0);
+                    let closest = p0 + seg * t;
+                    let distance = pointer.distance(closest);
+                    let p0_3d = v0;
+                    let p1_3d = v1;
+                    let closest_3d = [
+                        p0_3d[0] + (p1_3d[0] - p0_3d[0]) * t as f32,
+                        p0_3d[1] + (p1_3d[1] - p0_3d[1]) * t as f32,
+                        p0_3d[2] + (p1_3d[2] - p0_3d[2]) * t as f32,
+                    ];
+                    let closest_depth = camera.project(closest_3d).depth;
+                    if distance <= tolerance_px {
+                        let is_better = nearest.is_none_or(|(best_distance, best_depth, _, _)| {
+                            distance < best_distance
+                                || (distance == best_distance && closest_depth > best_depth)
+                        });
+                        if is_better {
+                            nearest = Some((distance, closest_depth, closest_3d, SnapKind::CurveEdge));
+                        }
+                    }
+                }
             }
         }
     }
-    nearest
+    nearest.map(|(_, _, point, kind)| SnappedPoint {
+        position_mm: point.map(f64::from),
+        kind,
+    })
 }
 
 fn snapped_transform_delta(
@@ -6704,32 +7243,37 @@ fn snapped_transform_delta(
     objects: &[SceneItem],
     selected_ids: &BTreeSet<u64>,
     grid_snap_enabled: bool,
-    curve_snap_enabled: bool,
+    object_snaps: ObjectSnapSettings,
     grid_spacing_mm: f64,
     constrained_axes: Option<[bool; 3]>,
 ) -> ([f64; 3], SnapKind) {
     let candidate_mm = std::array::from_fn(|axis| anchor_mm[axis] + raw_delta_mm[axis]);
-    if curve_snap_enabled {
+    if object_snaps.endpoint || object_snaps.midpoint || object_snaps.center {
         let candidate_screen = camera
             .project(candidate_mm.map(|value| value as f32))
             .position;
-        if let Some(vertex_mm) =
-            nearest_curve_vertex(candidate_screen, camera, objects, 12.0, Some(selected_ids))
-        {
+        if let Some(snapped) = nearest_object_snap(
+            candidate_screen,
+            camera,
+            objects,
+            12.0,
+            Some(selected_ids),
+            object_snaps,
+        ) {
             let snapped_mm = if let Some(constrained_axes) = constrained_axes {
                 std::array::from_fn(|axis| {
                     if constrained_axes[axis] {
-                        vertex_mm[axis]
+                        snapped.position_mm[axis]
                     } else {
                         candidate_mm[axis]
                     }
                 })
             } else {
-                camera.point_on_drag_plane(candidate_mm, vertex_mm)
+                camera.point_on_drag_plane(candidate_mm, snapped.position_mm)
             };
             return (
                 std::array::from_fn(|axis| snapped_mm[axis] - anchor_mm[axis]),
-                SnapKind::CurveVertex,
+                snapped.kind,
             );
         }
     }
@@ -7200,9 +7744,9 @@ fn gumball_plane_label(axis_a: usize, axis_b: usize) -> String {
 
 fn gumball_axis_color(axis: usize) -> Color32 {
     match axis {
-        0 => Color32::from_rgb(237, 94, 88),
-        1 => Color32::from_rgb(93, 203, 128),
-        _ => Color32::from_rgb(94, 157, 245),
+        0 => Color32::from_rgb(180, 255, 100),
+        1 => Color32::from_rgb(100, 255, 180),
+        _ => Color32::from_rgb(60, 255, 255),
     }
 }
 
@@ -7303,8 +7847,8 @@ fn draw_gumball(painter: &egui::Painter, camera: SceneCamera, origin: [f32; 3], 
                     };
                     painter.add(egui::Shape::convex_polygon(
                         points.to_vec(),
-                        Color32::from_rgba_unmultiplied(235, 204, 122, 54),
-                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(245, 218, 154, 180)),
+                        Color32::from_rgba_unmultiplied(0, 180, 40, 54),
+                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(0, 255, 100, 180)),
                     ));
                 }
             }
@@ -7357,7 +7901,7 @@ fn draw_gumball(painter: &egui::Painter, camera: SceneCamera, origin: [f32; 3], 
         }
     }
     painter.circle_filled(center, 5.5, Color32::WHITE);
-    painter.circle_stroke(center, 7.0, Stroke::new(1.5, Color32::from_rgb(19, 24, 31)));
+    painter.circle_stroke(center, 7.0, Stroke::new(1.5, Color32::from_rgb(0, 20, 0)));
 }
 
 fn select_scene_objects_in_rect(
@@ -7409,13 +7953,13 @@ fn draw_selection_marquee(painter: &egui::Painter, start: Pos2, end: Pos2) {
     let window_select = end.x >= start.x;
     let (fill, stroke) = if window_select {
         (
-            Color32::from_rgba_unmultiplied(73, 168, 232, 32),
-            Color32::from_rgb(88, 190, 246),
+            Color32::from_rgba_unmultiplied(0, 180, 50, 40),
+            Color32::from_rgb(0, 220, 60),
         )
     } else {
         (
-            Color32::from_rgba_unmultiplied(75, 205, 150, 32),
-            Color32::from_rgb(92, 221, 166),
+            Color32::from_rgba_unmultiplied(0, 200, 70, 40),
+            Color32::from_rgb(0, 255, 100),
         )
     };
     painter.rect_filled(rect, egui::CornerRadius::ZERO, fill);
@@ -7589,9 +8133,9 @@ fn draw_construction_grid(
         while coordinate <= high[axis] && coordinate.is_finite() {
             let origin_line = coordinate.abs() <= spacing * 1e-9;
             let stroke = if origin_line {
-                Stroke::new(1.2, Color32::from_rgb(52, 72, 83))
+                Stroke::new(1.2, Color32::from_rgb(0, 180, 40))
             } else {
-                Stroke::new(1.0, Color32::from_rgb(31, 39, 49))
+                Stroke::new(1.0, Color32::from_rgb(0, 80, 20))
             };
             let endpoints = if axis == 0 {
                 [
@@ -7631,14 +8175,14 @@ fn draw_curve_draft(
         .iter()
         .map(|point| camera.project(point.map(|value| value as f32)).position)
         .collect();
-    let stroke = Stroke::new(2.2, Color32::from_rgb(100, 206, 235));
+    let stroke = Stroke::new(2.2, MATRIX_GREEN);
     for segment in projected.windows(2) {
         painter.line_segment([segment[0], segment[1]], stroke);
     }
 
     if draft.kind == PrimitiveKind::PolylineCurve && draft.points_mm.len() >= 3 {
         if let (Some(last), Some(first)) = (projected.last().copied(), projected.first().copied()) {
-            let closing = Stroke::new(1.5, Color32::from_rgb(255, 194, 94));
+            let closing = Stroke::new(1.5, MATRIX_GREEN_BRIGHT);
             if points.len() > draft.points_mm.len() {
                 let target = projected[projected.len() - 1];
                 painter.line_segment([target, first], closing);
@@ -7660,9 +8204,9 @@ fn draw_curve_draft(
             .project(world_point.map(|value| value as f32))
             .position;
         let color = if index == 0 {
-            Color32::from_rgb(255, 194, 94)
+            MATRIX_GREEN_BRIGHT
         } else {
-            Color32::from_rgb(100, 206, 235)
+            MATRIX_GREEN
         };
         painter.circle_filled(point, if index == 0 { 4.0 } else { 3.0 }, color);
     }
@@ -7780,7 +8324,529 @@ fn curve_draft_preview_points(
     points
 }
 
+// Software Z-buffer renderer for shaded viewport mode
+struct ZBufferRenderer {
+    width: usize,
+    height: usize,
+    depth_buffer: Vec<f32>,
+    color_buffer: Vec<Color32>,
+}
+
+impl ZBufferRenderer {
+    fn new(width: usize, height: usize) -> Self {
+        let size = width * height;
+        Self {
+            width,
+            height,
+            depth_buffer: vec![f32::INFINITY; size],
+            color_buffer: vec![Color32::TRANSPARENT; size],
+        }
+    }
+
+    fn clear(&mut self, color: Color32) {
+        self.depth_buffer.fill(f32::INFINITY);
+        self.color_buffer.fill(color);
+    }
+
+    fn index(&self, x: usize, y: usize) -> usize {
+        y * self.width + x
+    }
+
+    fn draw_triangle(
+        &mut self,
+        v0: Pos2,
+        v1: Pos2,
+        v2: Pos2,
+        depth0: f32,
+        depth1: f32,
+        depth2: f32,
+        color: Color32,
+    ) {
+        // Bounding box
+        let min_x = v0.x.min(v1.x).min(v2.x).floor() as i32;
+        let max_x = v0.x.max(v1.x).max(v2.x).ceil() as i32;
+        let min_y = v0.y.min(v1.y).min(v2.y).floor() as i32;
+        let max_y = v0.y.max(v1.y).max(v2.y).ceil() as i32;
+
+        let min_x = min_x.clamp(0, self.width as i32 - 1);
+        let max_x = max_x.clamp(0, self.width as i32 - 1);
+        let min_y = min_y.clamp(0, self.height as i32 - 1);
+        let max_y = max_y.clamp(0, self.height as i32 - 1);
+
+        // Precompute edge functions
+        let area = edge_function(v0, v1, v2);
+        if area.abs() < 1e-6 {
+            return; // Degenerate triangle
+        }
+
+        let inv_area = 1.0 / area;
+
+        for y in min_y..=max_y {
+            for x in min_x..=max_x {
+                let p = Pos2::new(x as f32 + 0.5, y as f32 + 0.5);
+
+                // Barycentric coordinates
+                let w0 = edge_function(v1, v2, p) * inv_area;
+                let w1 = edge_function(v2, v0, p) * inv_area;
+                let w2 = edge_function(v0, v1, p) * inv_area;
+
+                // Check if point is inside triangle (with small epsilon for edge inclusion)
+                if w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 {
+                    // Interpolate depth
+                    let depth = w0 * depth0 + w1 * depth1 + w2 * depth2;
+
+                    let idx = self.index(x as usize, y as usize);
+                    if depth < self.depth_buffer[idx] {
+                        self.depth_buffer[idx] = depth;
+                        self.color_buffer[idx] = color;
+                    }
+                }
+            }
+        }
+    }
+
+    fn to_color_image(&self) -> egui::ColorImage {
+        let pixels: Vec<egui::Color32> = self.color_buffer.iter().copied().collect();
+        egui::ColorImage::new([self.width, self.height], pixels)
+    }
+}
+
+fn edge_function(a: Pos2, b: Pos2, c: Pos2) -> f32 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+fn draw_scene_preview_zbuffer(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    objects: &[SceneItem],
+    camera: SceneCamera,
+    selected_ids: &BTreeSet<u64>,
+    mode: InteractionMode,
+    active_kind: PrimitiveKind,
+    curve_drawing_mode: CurveDrawingMode,
+    hover_position: Option<SnappedPoint>,
+    wireframe: bool,
+    grid_snap_spacing_mm: Option<f64>,
+    copy_preview: &CopyViewportPreview,
+    curve_draft: Option<&CurveDraft>,
+) {
+    // For wireframe mode, fall back to painter's algorithm
+    if wireframe {
+        draw_scene_preview_painter(
+            painter,
+            rect,
+            objects,
+            camera,
+            selected_ids,
+            mode,
+            active_kind,
+            curve_drawing_mode,
+            hover_position,
+            wireframe,
+            grid_snap_spacing_mm,
+            copy_preview,
+            curve_draft,
+        );
+        return;
+    }
+
+    let width = rect.width() as usize;
+    let height = rect.height() as usize;
+    if width == 0 || height == 0 {
+        return;
+    }
+
+    let mut renderer = ZBufferRenderer::new(width, height);
+    renderer.clear(Color32::from_rgb(0, 20, 0));
+
+    // Draw construction grid first (to background)
+    // We'll draw grid on top after Z-buffer
+
+    // Collect all triangles
+    struct Triangle {
+        v0: Pos2,
+        v1: Pos2,
+        v2: Pos2,
+        depth0: f32,
+        depth1: f32,
+        depth2: f32,
+        color: Color32,
+        edge_color: Color32,
+    }
+
+    let mut triangles = Vec::new();
+    let light = normalize([0.45, -0.6, 0.8]);
+
+    for (item, ghost) in objects
+        .iter()
+        .map(|item| (item, false))
+        .chain(copy_preview.objects.iter().map(|item| (item, true)))
+    {
+        if !item.is_visible() {
+            continue;
+        }
+        let selected = selected_ids.contains(&item.data.id)
+            || copy_preview.selected_ids.contains(&item.data.id);
+
+        if item.mesh.faces.is_empty() {
+            // Curves - draw as lines (will handle separately)
+            continue;
+        }
+
+        for face in &item.mesh.faces {
+            if face.indices.len() < 3
+                || face
+                    .indices
+                    .iter()
+                    .any(|index| *index >= item.mesh.vertices.len())
+            {
+                continue;
+            }
+
+            // Triangulate face (fan triangulation for convex polygons)
+            let indices = &face.indices;
+            for i in 1..indices.len() - 1 {
+                let i0 = indices[0];
+                let i1 = indices[i];
+                let i2 = indices[i + 1];
+
+                let v0_3d = item.mesh.vertices[i0];
+                let v1_3d = item.mesh.vertices[i1];
+                let v2_3d = item.mesh.vertices[i2];
+
+                let p0 = camera.project(v0_3d);
+                let p1 = camera.project(v1_3d);
+                let p2 = camera.project(v2_3d);
+
+                let brightness = 0.50 + 0.50 * dot(face.normal, light).max(0.0);
+                let base = if ghost {
+                    [48, 133, 176]
+                } else if selected {
+                    [62, 168, 151]
+                } else {
+                    item.layer_color_rgb
+                };
+                let color = if ghost {
+                    Color32::from_rgba_unmultiplied(
+                        (base[0] as f32 * brightness).clamp(0.0, 255.0) as u8,
+                        (base[1] as f32 * brightness).clamp(0.0, 255.0) as u8,
+                        (base[2] as f32 * brightness).clamp(0.0, 255.0) as u8,
+                        120,
+                    )
+                } else {
+                    shade(base, brightness)
+                };
+
+                let edge_color = if ghost {
+                    Color32::from_rgb(100, 255, 150)
+                } else if selected {
+                    Color32::from_rgb(150, 255, 200)
+                } else {
+                    Color32::from_rgb(0, 50, 10)
+                };
+
+                triangles.push(Triangle {
+                    v0: p0.position,
+                    v1: p1.position,
+                    v2: p2.position,
+                    depth0: p0.depth,
+                    depth1: p1.depth,
+                    depth2: p2.depth,
+                    color,
+                    edge_color,
+                });
+            }
+        }
+    }
+
+    // Sort triangles by average depth (back-to-front for transparency handling)
+    // But we use Z-buffer so order doesn't strictly matter for opaque
+    triangles.sort_by(|a, b| {
+        let da = (a.depth0 + a.depth1 + a.depth2) / 3.0;
+        let db = (b.depth0 + b.depth1 + b.depth2) / 3.0;
+        da.total_cmp(&db)
+    });
+
+    // Rasterize triangles to Z-buffer
+    for tri in &triangles {
+        renderer.draw_triangle(
+            tri.v0, tri.v1, tri.v2,
+            tri.depth0, tri.depth1, tri.depth2,
+            tri.color,
+        );
+    }
+
+    // Draw the Z-buffer result as an image
+    let color_image = renderer.to_color_image();
+    let texture = painter.ctx().load_texture(
+        "viewport_zbuffer",
+        color_image,
+        egui::TextureOptions::LINEAR,
+    );
+    painter.image(texture.id(), rect, egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+
+    // Draw wireframe edges on top
+    for tri in &triangles {
+        let stroke = Stroke::new(1.0, tri.edge_color);
+        painter.line_segment([tri.v0, tri.v1], stroke);
+        painter.line_segment([tri.v1, tri.v2], stroke);
+        painter.line_segment([tri.v2, tri.v0], stroke);
+    }
+
+    // Draw curves (lines)
+    for (item, ghost) in objects
+        .iter()
+        .map(|item| (item, false))
+        .chain(copy_preview.objects.iter().map(|item| (item, true)))
+    {
+        if !item.is_visible() || !item.mesh.faces.is_empty() {
+            continue;
+        }
+        let selected = selected_ids.contains(&item.data.id)
+            || copy_preview.selected_ids.contains(&item.data.id);
+        let points: Vec<_> = item
+            .mesh
+            .vertices
+            .iter()
+            .map(|point| camera.project(*point))
+            .collect();
+        let kind = item.data.model.kind;
+        let closed = !matches!(
+            kind,
+            PrimitiveKind::LineCurve
+                | PrimitiveKind::OpenPolylineCurve
+                | PrimitiveKind::BezierCurve
+                | PrimitiveKind::ArcCurve
+        );
+        let segments = if closed {
+            points.len()
+        } else {
+            points.len().saturating_sub(1)
+        };
+        let stroke = Stroke::new(
+            if selected || ghost { 2.8 } else { 2.0 },
+            if ghost {
+                Color32::from_rgb(60, 220, 100)
+            } else if selected {
+                ACCENT
+            } else {
+                Color32::from_rgb(
+                    item.layer_color_rgb[0],
+                    item.layer_color_rgb[1],
+                    item.layer_color_rgb[2],
+                )
+            },
+        );
+        for index in 0..segments {
+            if points.is_empty() {
+                break;
+            }
+            let next = (index + 1) % points.len();
+            painter.line_segment([points[index].position, points[next].position], stroke);
+        }
+    }
+
+    // Draw construction grid on top
+    draw_construction_grid(painter, rect, camera, grid_snap_spacing_mm);
+
+    // Draw curve draft
+    if let Some(draft) = curve_draft {
+        draw_curve_draft(painter, camera, draft, hover_position);
+    }
+
+    // Draw empty canvas text
+    if objects.is_empty() && copy_preview.objects.is_empty() && curve_draft.is_none() {
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "Blank canvas\nChoose a tool, then click the viewport to place it",
+            egui::FontId::proportional(18.0),
+            MATRIX_TEXT_DIM,
+        );
+    }
+
+    // Draw copy preview
+    if let (Some(base), Some(target)) = (copy_preview.base_point_mm, copy_preview.target_point_mm) {
+        let base = camera.project(base.map(|value| value as f32)).position;
+        let target = camera.project(target.map(|value| value as f32)).position;
+        let difference = target - base;
+        let dash_count = (difference.length() / 10.0).ceil().clamp(1.0, 64.0) as usize;
+        for index in (0..dash_count).step_by(2) {
+            let start = difference * (index as f32 / dash_count as f32);
+            let end = difference * ((index + 1).min(dash_count) as f32 / dash_count as f32);
+            painter.line_segment(
+                [base + start, base + end],
+                Stroke::new(1.4, Color32::from_rgb(60, 220, 100)),
+            );
+        }
+        painter.circle_filled(base, 3.5, MATRIX_GREEN_BRIGHT);
+        painter.circle_stroke(
+            target,
+            5.0,
+            Stroke::new(1.5, Color32::from_rgb(60, 220, 100)),
+        );
+    }
+
+    // Draw hover snap indicator
+    if let Some(snapped) = hover_position {
+        let point = camera
+            .project(snapped.position_mm.map(|value| value as f32))
+            .position;
+        let snap_color = match snapped.kind {
+            SnapKind::None | SnapKind::Grid => ACCENT,
+            SnapKind::CurveVertex => Color32::from_rgb(255, 200, 80),
+            SnapKind::CurveMidpoint => Color32::from_rgb(100, 255, 180),
+            SnapKind::CurveCenter => Color32::from_rgb(180, 150, 255),
+            SnapKind::CurveEdge => Color32::from_rgb(100, 255, 100),
+        };
+        painter.line_segment(
+            [point + Vec2::new(-7.0, 0.0), point + Vec2::new(7.0, 0.0)],
+            Stroke::new(1.4, snap_color),
+        );
+        painter.line_segment(
+            [point + Vec2::new(0.0, -7.0), point + Vec2::new(0.0, 7.0)],
+            Stroke::new(1.4, snap_color),
+        );
+        match snapped.kind {
+            SnapKind::CurveVertex => {
+                painter.circle_stroke(point, 5.0, Stroke::new(1.4, snap_color));
+            }
+            SnapKind::CurveMidpoint => {
+                painter.rect_stroke(
+                    egui::Rect::from_center_size(point, Vec2::splat(8.0)),
+                    egui::CornerRadius::ZERO,
+                    Stroke::new(1.4, snap_color),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            SnapKind::CurveCenter => {
+                let diamond = [
+                    point + Vec2::new(0.0, -6.0),
+                    point + Vec2::new(6.0, 0.0),
+                    point + Vec2::new(0.0, 6.0),
+                    point + Vec2::new(-6.0, 0.0),
+                    point + Vec2::new(0.0, -6.0),
+                ];
+                painter.add(egui::Shape::line(diamond.to_vec(), Stroke::new(1.4, snap_color)));
+            }
+            SnapKind::CurveEdge => {
+                painter.rect_stroke(
+                    egui::Rect::from_center_size(point, Vec2::splat(10.0)),
+                    egui::CornerRadius::ZERO,
+                    Stroke::new(1.4, snap_color),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            SnapKind::None | SnapKind::Grid => {}
+        }
+        let snap_label = match snapped.kind {
+            SnapKind::None => "",
+            SnapKind::Grid => " · Grid",
+            SnapKind::CurveVertex => " · Endpoint",
+            SnapKind::CurveMidpoint => " · Midpoint",
+            SnapKind::CurveCenter => " · Center",
+            SnapKind::CurveEdge => " · Edge",
+        };
+        painter.text(
+            point + Vec2::new(10.0, -10.0),
+            egui::Align2::LEFT_BOTTOM,
+            format!(
+                "{} · {:.2}, {:.2} mm{snap_label}",
+                if mode == InteractionMode::Copy {
+                    if copy_preview.base_point_mm.is_some() {
+                        "Copy target"
+                    } else {
+                        "Copy base"
+                    }
+                } else if let Some(draft) = curve_draft {
+                    match draft.kind {
+                        PrimitiveKind::LineCurve => {
+                            if draft.points_mm.len() == 1 {
+                                "Line endpoint"
+                            } else {
+                                "Line"
+                            }
+                        }
+                        PrimitiveKind::OpenPolylineCurve => "Polyline point",
+                        PrimitiveKind::PolylineCurve
+                            if draft.drawing_mode == CurveDrawingMode::Rectangle =>
+                        {
+                            "Rectangle opposite corner"
+                        }
+                        PrimitiveKind::PolylineCurve => "Profile point",
+                        PrimitiveKind::CircleCurve => "Circle radius",
+                        PrimitiveKind::EllipseCurve if draft.points_mm.len() == 1 => {
+                            "Ellipse major axis"
+                        }
+                        PrimitiveKind::EllipseCurve => "Ellipse minor axis",
+                        PrimitiveKind::ArcCurve if draft.points_mm.len() == 1 => "Arc start",
+                        PrimitiveKind::ArcCurve => "Arc endpoint",
+                        _ => active_kind.display_name(),
+                    }
+                } else {
+                    active_kind.display_name()
+                },
+                snapped.position_mm[0],
+                snapped.position_mm[1]
+            ),
+            egui::FontId::proportional(12.0),
+            snap_color,
+        );
+    }
+}
+
+// Main dispatch function - uses Z-buffer for shaded, painter for wireframe
 fn draw_scene_preview(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    objects: &[SceneItem],
+    camera: SceneCamera,
+    selected_ids: &BTreeSet<u64>,
+    mode: InteractionMode,
+    active_kind: PrimitiveKind,
+    curve_drawing_mode: CurveDrawingMode,
+    hover_position: Option<SnappedPoint>,
+    wireframe: bool,
+    grid_snap_spacing_mm: Option<f64>,
+    copy_preview: &CopyViewportPreview,
+    curve_draft: Option<&CurveDraft>,
+) {
+    if wireframe {
+        draw_scene_preview_painter(
+            painter,
+            rect,
+            objects,
+            camera,
+            selected_ids,
+            mode,
+            active_kind,
+            curve_drawing_mode,
+            hover_position,
+            wireframe,
+            grid_snap_spacing_mm,
+            copy_preview,
+            curve_draft,
+        );
+    } else {
+        draw_scene_preview_zbuffer(
+            painter,
+            rect,
+            objects,
+            camera,
+            selected_ids,
+            mode,
+            active_kind,
+            curve_drawing_mode,
+            hover_position,
+            wireframe,
+            grid_snap_spacing_mm,
+            copy_preview,
+            curve_draft,
+        );
+    }
+}
+
+fn draw_scene_preview_painter(
     painter: &egui::Painter,
     rect: egui::Rect,
     objects: &[SceneItem],
@@ -7798,7 +8864,7 @@ fn draw_scene_preview(
     painter.rect_filled(
         rect,
         egui::CornerRadius::ZERO,
-        Color32::from_rgb(19, 24, 31),
+        Color32::from_rgb(0, 20, 0),
     );
     draw_construction_grid(painter, rect, camera, grid_snap_spacing_mm);
 
@@ -7836,7 +8902,7 @@ fn draw_scene_preview(
             let stroke = Stroke::new(
                 if selected || ghost { 2.8 } else { 2.0 },
                 if ghost {
-                    Color32::from_rgb(91, 183, 224)
+                    Color32::from_rgb(60, 220, 100)
                 } else if selected {
                     ACCENT
                 } else {
@@ -7893,7 +8959,7 @@ fn draw_scene_preview(
             let stroke = Stroke::new(
                 if selected || ghost { 2.1 } else { 1.1 },
                 if ghost {
-                    Color32::from_rgb(91, 183, 224)
+                    Color32::from_rgb(60, 220, 100)
                 } else if selected {
                     ACCENT
                 } else {
@@ -7927,11 +8993,11 @@ fn draw_scene_preview(
                 Stroke::new(
                     if selected || ghost { 1.8 } else { 1.0 },
                     if ghost {
-                        Color32::from_rgb(164, 220, 247)
+                        Color32::from_rgb(100, 255, 150)
                     } else if selected {
-                        Color32::from_rgb(171, 251, 230)
+                        Color32::from_rgb(150, 255, 200)
                     } else {
-                        Color32::from_rgb(50, 39, 28)
+                        Color32::from_rgb(0, 50, 10)
                     },
                 ),
             ));
@@ -7948,7 +9014,7 @@ fn draw_scene_preview(
             egui::Align2::CENTER_CENTER,
             "Blank canvas\nChoose a tool, then click the viewport to place it",
             egui::FontId::proportional(18.0),
-            Color32::from_rgb(156, 169, 184),
+            MATRIX_TEXT_DIM,
         );
     }
     if let (Some(base), Some(target)) = (copy_preview.base_point_mm, copy_preview.target_point_mm) {
@@ -7961,14 +9027,14 @@ fn draw_scene_preview(
             let end = difference * ((index + 1).min(dash_count) as f32 / dash_count as f32);
             painter.line_segment(
                 [base + start, base + end],
-                Stroke::new(1.4, Color32::from_rgb(91, 183, 224)),
+                Stroke::new(1.4, Color32::from_rgb(60, 220, 100)),
             );
         }
-        painter.circle_filled(base, 3.5, Color32::from_rgb(255, 194, 94));
+        painter.circle_filled(base, 3.5, MATRIX_GREEN_BRIGHT);
         painter.circle_stroke(
             target,
             5.0,
-            Stroke::new(1.5, Color32::from_rgb(91, 183, 224)),
+            Stroke::new(1.5, Color32::from_rgb(60, 220, 100)),
         );
     }
     if let Some(snapped) = hover_position {
@@ -7977,7 +9043,10 @@ fn draw_scene_preview(
             .position;
         let snap_color = match snapped.kind {
             SnapKind::None | SnapKind::Grid => ACCENT,
-            SnapKind::CurveVertex => Color32::from_rgb(255, 194, 94),
+            SnapKind::CurveVertex => Color32::from_rgb(255, 200, 80),
+            SnapKind::CurveMidpoint => Color32::from_rgb(100, 255, 180),
+            SnapKind::CurveCenter => Color32::from_rgb(180, 150, 255),
+            SnapKind::CurveEdge => Color32::from_rgb(100, 255, 100),
         };
         painter.line_segment(
             [point + Vec2::new(-7.0, 0.0), point + Vec2::new(7.0, 0.0)],
@@ -7987,13 +9056,45 @@ fn draw_scene_preview(
             [point + Vec2::new(0.0, -7.0), point + Vec2::new(0.0, 7.0)],
             Stroke::new(1.4, snap_color),
         );
-        if snapped.kind == SnapKind::CurveVertex {
-            painter.circle_stroke(point, 5.0, Stroke::new(1.4, snap_color));
+        match snapped.kind {
+            SnapKind::CurveVertex => {
+                painter.circle_stroke(point, 5.0, Stroke::new(1.4, snap_color));
+            }
+            SnapKind::CurveMidpoint => {
+                painter.rect_stroke(
+                    egui::Rect::from_center_size(point, Vec2::splat(8.0)),
+                    egui::CornerRadius::ZERO,
+                    Stroke::new(1.4, snap_color),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            SnapKind::CurveCenter => {
+                let diamond = [
+                    point + Vec2::new(0.0, -6.0),
+                    point + Vec2::new(6.0, 0.0),
+                    point + Vec2::new(0.0, 6.0),
+                    point + Vec2::new(-6.0, 0.0),
+                    point + Vec2::new(0.0, -6.0),
+                ];
+                painter.add(egui::Shape::line(diamond.to_vec(), Stroke::new(1.4, snap_color)));
+            }
+            SnapKind::CurveEdge => {
+                painter.rect_stroke(
+                    egui::Rect::from_center_size(point, Vec2::splat(10.0)),
+                    egui::CornerRadius::ZERO,
+                    Stroke::new(1.4, snap_color),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            SnapKind::None | SnapKind::Grid => {}
         }
         let snap_label = match snapped.kind {
             SnapKind::None => "",
             SnapKind::Grid => " · Grid",
-            SnapKind::CurveVertex => " · Curve vertex",
+            SnapKind::CurveVertex => " · Endpoint",
+            SnapKind::CurveMidpoint => " · Midpoint",
+            SnapKind::CurveCenter => " · Center",
+            SnapKind::CurveEdge => " · Edge",
         };
         painter.text(
             point + Vec2::new(10.0, -10.0),
@@ -8120,12 +9221,12 @@ fn draw_scene_preview(
         egui::Align2::LEFT_BOTTOM,
         instruction,
         egui::FontId::proportional(12.0),
-        Color32::from_rgb(168, 176, 188),
+        MATRIX_TEXT_DIM,
     );
     painter.rect_stroke(
         rect,
         egui::CornerRadius::ZERO,
-        Stroke::new(1.0, Color32::from_rgb(62, 68, 78)),
+        Stroke::new(1.0, MATRIX_EDGE),
         egui::StrokeKind::Inside,
     );
 }
@@ -8299,7 +9400,7 @@ fn placement_preview_item(
 }
 
 fn scene_item_from_model(data: SceneObjectData) -> SceneItem {
-    build_scene_item(data).unwrap_or_else(|_| SceneItem {
+    build_scene_item(data, 0.05, 0.35).unwrap_or_else(|_| SceneItem {
         data,
         mesh: make_model_preview_mesh_mm(data.model),
         analysis: None,
@@ -8317,7 +9418,11 @@ fn models_are_similar(left: PrimitiveModel, right: PrimitiveModel) -> bool {
     left == right
 }
 
-fn build_scene_item(data: SceneObjectData) -> Result<SceneItem, Box<dyn Error>> {
+fn build_scene_item(
+    data: SceneObjectData,
+    linear_deflection_mm: f64,
+    angular_deflection_rad: f64,
+) -> Result<SceneItem, Box<dyn Error>> {
     let model = data.model;
     let kernel = openjewelcad_cad_ffi::Kernel::from_environment()?;
     let shape = model.create_shape(&kernel)?;
@@ -8349,7 +9454,7 @@ fn build_scene_item(data: SceneObjectData) -> Result<SceneItem, Box<dyn Error>> 
     let mesh = if model.kind.is_curve() {
         make_model_preview_mesh_mm(model)
     } else {
-        PreviewMesh::from_occt(shape.tessellate(0.05, 0.35)?)?
+        PreviewMesh::from_occt(shape.tessellate(linear_deflection_mm, angular_deflection_rad)?)?
     };
     Ok(SceneItem {
         data,
@@ -9701,7 +10806,7 @@ mod preview_tests {
         );
         let endpoint = [5.0, 0.0, 0.0];
         let pointer = camera.project(endpoint).position + Vec2::new(3.0, 4.0);
-        let snapped = snapped_placement_point(pointer, camera, &[item], true, true, 1.0).unwrap();
+        let snapped = snapped_placement_point(pointer, camera, &[item], true, ObjectSnapSettings { endpoint: true, midpoint: false, center: false }, 1.0).unwrap();
         assert_eq!(snapped.kind, SnapKind::CurveVertex);
         assert_eq!(snapped.position_mm, endpoint.map(f64::from));
     }
@@ -9712,7 +10817,7 @@ mod preview_tests {
         let camera = scene_camera(rect, &[], ViewportCameraState::for_preset(ViewPreset::Top));
         let point = [2.6, -3.4, 0.0];
         let pointer = camera.project(point.map(|value| value as f32)).position;
-        let snapped = snapped_placement_point(pointer, camera, &[], true, true, 1.0).unwrap();
+        let snapped = snapped_placement_point(pointer, camera, &[], true, ObjectSnapSettings::default(), 1.0).unwrap();
         assert_eq!(snapped.kind, SnapKind::Grid);
         assert_eq!(snapped.position_mm, [3.0, -3.0, 0.0]);
     }
@@ -9731,7 +10836,7 @@ mod preview_tests {
             &[],
             &selected,
             true,
-            false,
+            ObjectSnapSettings::default(),
             1.0,
             camera.drag_constraint_axes(),
         );
@@ -9747,7 +10852,7 @@ mod preview_tests {
             &[],
             &selected,
             true,
-            false,
+            ObjectSnapSettings::default(),
             1.0,
             Some([true, false, false]),
         );
@@ -9763,7 +10868,7 @@ mod preview_tests {
             &[],
             &selected,
             true,
-            false,
+            ObjectSnapSettings::default(),
             1.0,
             Some([true, true, false]),
         );
@@ -9808,7 +10913,7 @@ mod preview_tests {
             &objects,
             &selected,
             true,
-            true,
+            ObjectSnapSettings { endpoint: true, midpoint: false, center: false },
             1.0,
             camera.drag_constraint_axes(),
         );
